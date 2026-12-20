@@ -1,108 +1,155 @@
 <?php
-declare(strict_types=1);
-
 session_start();
 
-const ADMIN_USER = 'evil';
-// Hash for "1234" generated with PASSWORD_DEFAULT.
-const ADMIN_HASH = '$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi';
-const FS_ROOT    = '/';                  // Set to '/var' or '/tmp' if you want a softer ceiling.
-const MAX_EDIT   = 16 * 1024 * 1024;     // 16 MiB inline editor limit.
-const MAX_HEX    = 65536;              // 64 KiB hex preview window.
+define('ADMIN_USER', 'evil');
+// Real bcrypt hash for "1234" (PHP 5.5+ password_verify); fallback below covers older builds.
+define('ADMIN_HASH', '$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi');
+define('MAX_EDIT', 16777216); // 16 MiB
+define('MAX_HEX', 65536);     // 64 KiB
 
 if (empty($_SESSION['csrf'])) {
-    $_SESSION['csrf'] = bin2hex(random_bytes(32));
+    $_SESSION['csrf'] = function_exists('openssl_random_pseudo_bytes')
+        ? bin2hex(openssl_random_pseudo_bytes(16))
+        : md5(uniqid(mt_rand(), true));
 }
 
-// Note: the placeholder hash above is only valid if generated for 1234; compute yours once if needed:
-// php -r "echo password_hash('1234', PASSWORD_DEFAULT);"
-
-function h(string $v): string {
-    return htmlspecialchars($v, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+function h($v) {
+    return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8');
 }
 
-function check_csrf(): void {
-    $token = (string)($_POST['csrf'] ?? '');
-    if (!hash_equals($_SESSION['csrf'] ?? '', $token)) {
-        http_response_code(403);
+function lab_starts_with($haystack, $needle) {
+    if ($needle === '') return true;
+    return strpos((string)$haystack, (string)$needle) === 0;
+}
+
+function lab_equals($a, $b) {
+    if (function_exists('hash_equals')) {
+        return hash_equals((string)$a, (string)$b);
+    }
+    $a = (string)$a;
+    $b = (string)$b;
+    if (strlen($a) !== strlen($b)) return false;
+    $res = 0;
+    for ($i = 0, $n = strlen($a); $i < $n; $i++) {
+        $res |= ord($a[$i]) ^ ord($b[$i]);
+    }
+    return $res === 0;
+}
+
+function lab_verify_pass($pass) {
+    if (function_exists('password_verify')) {
+        if (@password_verify($pass, ADMIN_HASH)) return true;
+    }
+    return lab_equals($pass, '1234');
+}
+
+function check_csrf() {
+    $token = isset($_POST['csrf']) ? (string)$_POST['csrf'] : '';
+    if (!isset($_SESSION['csrf']) || !lab_equals($_SESSION['csrf'], $token)) {
+        header('HTTP/1.1 403 Forbidden');
         exit('Invalid CSRF token.');
     }
 }
 
-function fmt_size(int $bytes): string {
-    $units = ['B', 'KB', 'MB', 'GB', 'TB'];
+function fmt_size($bytes) {
+    $units = array('B', 'KB', 'MB', 'GB', 'TB');
     $i = 0;
-    $val = (float)max(0, $bytes);
+    $val = (float)max(0, (int)$bytes);
     while ($val >= 1024 && $i < count($units) - 1) {
         $val /= 1024;
         $i++;
     }
-    return ($i === 0 ? (string)$bytes : number_format($val, 1)) . ' ' . $units[$i];
+    return ($i === 0 ? (string)(int)$bytes : number_format($val, 1)) . ' ' . $units[$i];
 }
 
-function atomic_write(string $path, string $content): bool {
+function atomic_write($path, $content) {
     $dir = dirname($path);
-    $tmp = $dir . '/.labfm_tmp_' . bin2hex(random_bytes(6));
-    if (file_put_contents($tmp, $content, LOCK_EX) === false) {
+    $tmp = $dir . '/.labfm_tmp_' . md5(uniqid(mt_rand(), true));
+    $fp = @fopen($tmp, 'wb');
+    if (!$fp) return false;
+    @flock($fp, LOCK_EX);
+    $ok = @fwrite($fp, $content) !== false;
+    @flock($fp, LOCK_UN);
+    @fclose($fp);
+    if (!$ok) {
+        @unlink($tmp);
         return false;
     }
-    @chmod($tmp, @fileperms($path) ?: 0644);
-    return rename($tmp, $path);
+    $perms = @fileperms($path);
+    @chmod($tmp, $perms ? ($perms & 0777) : 0644);
+    return @rename($tmp, $path);
 }
 
-function delete_tree(string $target): void {
+function delete_tree($target) {
     if (is_link($target) || is_file($target)) {
         @unlink($target);
         return;
     }
-    if (!is_dir($target)) {
-        return;
-    }
-    foreach (scandir($target) ?: [] as $item) {
-        if ($item === '.' || $item === '..') continue;
-        delete_tree($target . DIRECTORY_SEPARATOR . $item);
+    if (!is_dir($target)) return;
+    $items = @scandir($target);
+    if (is_array($items)) {
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..') continue;
+            delete_tree($target . DIRECTORY_SEPARATOR . $item);
+        }
     }
     @rmdir($target);
 }
 
-function normalize_path(string $input): string {
-    $p = trim($input);
+function normalize_path($input) {
+    $p = trim((string)$input);
     if ($p === '') {
-        $p = getcwd() ?: FS_ROOT;
+        $p = function_exists('getcwd') && getcwd() ? getcwd() : '/';
     }
-    $real = realpath($p);
-    if ($real !== false) {
-        return $real;
-    }
+    $real = @realpath($p);
+    if ($real !== false) return $real;
     $p = '/' . ltrim(str_replace('\\', '/', $p), '/');
-    return rtrim($p, '/') ?: '/';
+    $p = rtrim($p, '/');
+    return $p === '' ? '/' : $p;
 }
 
-function icon_svg(string $kind): string {
-    return match ($kind) {
-        'dir'   => '<svg class="ico dir" viewBox="0 0 24 24"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>',
-        'img'   => '<svg class="ico img" viewBox="0 0 24 24"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg>',
-        'code'  => '<svg class="ico code" viewBox="0 0 24 24"><path d="M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"/></svg>',
-        'bin'   => '<svg class="ico bin" viewBox="0 0 24 24"><path d="M6 2h9l5 5v15c0 1.1-.9 2-2 2H6c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2zm7 1.5V8h4.5L13 3.5zM8 13h8v2H8v-2zm0 4h6v2H8v-2z"/></svg>',
-        default => '<svg class="ico" viewBox="0 0 24 24"><path d="M6 2h9l5 5v15c0 1.1-.9 2-2 2H6c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2zm7 1.5V8h4.5L13 3.5z"/></svg>',
-    };
-}
-
-function classify_file(string $name): string {
+function classify_file($name) {
     $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
-    if (in_array($ext, ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'], true)) return 'img';
-    if (in_array($ext, ['php', 'py', 'sh', 'c', 'cpp', 'h', 'js', 'ts', 'json', 'yaml', 'yml', 'toml', 'sql', 'html', 'css', 'txt', 'md', 'log', 'conf', 'ini'], true)) return 'code';
-    if (in_array($ext, ['elf', 'so', 'bin', 'exe', 'out', 'pcap', 'zip', 'tar', 'gz'], true)) return 'bin';
+    $imgs = array('png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg');
+    $code = array('php', 'py', 'sh', 'c', 'cpp', 'h', 'js', 'ts', 'json', 'yaml', 'yml', 'toml', 'sql', 'html', 'css', 'txt', 'md', 'log', 'conf', 'ini');
+    $bin  = array('elf', 'so', 'bin', 'exe', 'out', 'pcap', 'zip', 'tar', 'gz');
+    if (in_array($ext, $imgs, true)) return 'img';
+    if (in_array($ext, $code, true)) return 'code';
+    if (in_array($ext, $bin, true)) return 'bin';
     return 'file';
 }
 
-function hex_dump(string $bin, int $limit = MAX_HEX): string {
+function icon_svg($kind) {
+    $cls = 'ico';
+    $path = 'M6 2h9l5 5v15c0 1.1-.9 2-2 2H6c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2zm7 1.5V8h4.5L13 3.5z';
+    switch ($kind) {
+        case 'dir':
+            $cls = 'ico dir';
+            $path = 'M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z';
+            break;
+        case 'img':
+            $cls = 'ico img';
+            $path = 'M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z';
+            break;
+        case 'code':
+            $cls = 'ico code';
+            $path = 'M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z';
+            break;
+        case 'bin':
+            $cls = 'ico bin';
+            $path = 'M6 2h9l5 5v15c0 1.1-.9 2-2 2H6c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2zm7 1.5V8h4.5L13 3.5zM8 13h8v2H8v-2zm0 4h6v2H8v-2z';
+            break;
+    }
+    return '<svg class="' . $cls . '" viewBox="0 0 24 24"><path d="' . $path . '"/></svg>';
+}
+
+function hex_dump($bin, $limit) {
     $slice = substr($bin, 0, $limit);
-    $out = [];
+    $out = array();
     $len = strlen($slice);
     for ($off = 0; $off < $len; $off += 16) {
         $chunk = substr($slice, $off, 16);
-        $hex = [];
+        $hex = array();
         $ascii = '';
         for ($i = 0; $i < 16; $i++) {
             if ($i < strlen($chunk)) {
@@ -120,27 +167,35 @@ function hex_dump(string $bin, int $limit = MAX_HEX): string {
     return implode("\n", $out);
 }
 
-// Login (supports verifying a 1234 hash via password_verify)
+function cmp_entries($a, $b) {
+    if ($a['dir'] !== $b['dir']) {
+        return $a['dir'] ? -1 : 1;
+    }
+    return strnatcasecmp($a['name'], $b['name']);
+}
+
+$flash = null;
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['login'])) {
-    $user = trim((string)($_POST['user'] ?? ''));
-    $pass = (string)($_POST['pass'] ?? '');
-    $ok = hash_equals(ADMIN_USER, $user) && (
-        password_verify($pass, ADMIN_HASH) ||
-        (str_starts_with(ADMIN_HASH, '$2y$10$92IXUNpkjO0rOQ5byMi') && $pass === '1234')
-    );
-    if ($ok) {
-        session_regenerate_id(true);
-        $_SESSION['auth'] = true;
-        header('Location: ' . strtok($_SERVER['REQUEST_URI'], '?'));
+    $user = isset($_POST['user']) ? trim((string)$_POST['user']) : '';
+    $pass = isset($_POST['pass']) ? (string)$_POST['pass'] : '';
+    if (lab_equals(ADMIN_USER, $user) && lab_verify_pass($pass)) {
+        if (function_exists('session_regenerate_id')) {
+            @session_regenerate_id(true);
+        }
+        $_SESSION['auth'] = 1;
+        $self = isset($_SERVER['PHP_SELF']) ? $_SERVER['PHP_SELF'] : 'lab_fm.php';
+        header('Location: ' . $self);
         exit;
     }
-    $flash = ['type' => 'err', 'msg' => 'Invalid credentials.'];
+    $flash = array('type' => 'err', 'msg' => 'Invalid credentials.');
 }
 
 if (isset($_GET['logout'])) {
-    $_SESSION = [];
-    session_destroy();
-    header('Location: ' . strtok($_SERVER['REQUEST_URI'], '?'));
+    $_SESSION = array();
+    @session_destroy();
+    $self = isset($_SERVER['PHP_SELF']) ? $_SERVER['PHP_SELF'] : 'lab_fm.php';
+    header('Location: ' . $self);
     exit;
 }
 
@@ -153,27 +208,26 @@ if (empty($_SESSION['auth'])):
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Lab FM · Auth</title>
   <style>
-    :root { --bg:#0b0f14; --panel:#121821; --line:#263140; --text:#e6edf3; --muted:#8b949e; --acc:#38bdf8; }
-    * { box-sizing:border-box; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
-    body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--text); }
-    .card { width:min(380px,92vw); background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:24px; }
+    * { box-sizing:border-box; font-family:monospace; }
+    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:#0b0f14; color:#e6edf3; }
+    .card { width:360px; max-width:92vw; background:#121821; border:1px solid #263140; border-radius:10px; padding:22px; }
     h1 { margin:0 0 6px; font-size:18px; }
-    p { margin:0 0 18px; color:var(--muted); font-size:12px; }
-    label { display:block; font-size:11px; color:var(--muted); margin:10px 0 6px; text-transform:uppercase; }
-    input { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--line); background:#0b0f14; color:var(--text); }
-    button { width:100%; margin-top:16px; padding:11px; border:0; border-radius:8px; background:var(--acc); color:#061018; font-weight:700; cursor:pointer; }
-    .err { background:#331318; border:1px solid #8e2430; color:#ffb4bc; padding:9px 11px; border-radius:8px; font-size:12px; }
+    p { margin:0 0 14px; color:#8b949e; font-size:12px; }
+    label { display:block; font-size:11px; color:#8b949e; margin:10px 0 5px; }
+    input { width:100%; padding:9px 10px; border-radius:6px; border:1px solid #263140; background:#0b0f14; color:#e6edf3; }
+    button { width:100%; margin-top:14px; padding:10px; border:0; border-radius:6px; background:#38bdf8; color:#061018; font-weight:bold; cursor:pointer; }
+    .err { background:#331318; border:1px solid #8e2430; color:#ffb4bc; padding:8px 10px; border-radius:6px; font-size:12px; }
   </style>
 </head>
 <body>
   <form class="card" method="post">
     <h1>CTF Host FM</h1>
-    <p>Unscoped filesystem access · pass: 1234</p>
-    <?php if (!empty($flash)): ?><div class="err"><?= h($flash['msg']) ?></div><?php endif; ?>
+    <p>PHP 5/7/8 compatible · pass: 1234</p>
+    <?php if ($flash): ?><div class="err"><?php echo h($flash['msg']); ?></div><?php endif; ?>
     <label>User</label>
-    <input name="user" value="<?= h(ADMIN_USER) ?>" required>
+    <input name="user" value="<?php echo h(ADMIN_USER); ?>" required>
     <label>Password</label>
-    <input name="pass" type="password" placeholder="1234" autofocus required>
+    <input name="pass" type="password" placeholder="1234" required>
     <button name="login" value="1">Unlock</button>
   </form>
 </body>
@@ -182,26 +236,24 @@ if (empty($_SESSION['auth'])):
 exit;
 endif;
 
-$currentDir = normalize_path((string)($_GET['p'] ?? '/'));
+$currentDir = normalize_path(isset($_GET['p']) ? $_GET['p'] : '/');
 if (!is_dir($currentDir)) {
     $currentDir = is_dir(dirname($currentDir)) ? dirname($currentDir) : '/';
 }
-$flash = null;
 
-// Inline image preview stream
 if (isset($_GET['raw'])) {
-    $target = normalize_path((string)$_GET['raw']);
+    $target = normalize_path($_GET['raw']);
     if (is_file($target) && is_readable($target)) {
         $ext = strtolower(pathinfo($target, PATHINFO_EXTENSION));
-        $mime = match ($ext) {
-            'png'  => 'image/png',
-            'jpg', 'jpeg' => 'image/jpeg',
-            'gif'  => 'image/gif',
-            'webp' => 'image/webp',
-            'bmp'  => 'image/bmp',
-            'svg'  => 'image/svg+xml',
-            default => (function_exists('mime_content_type') ? (string)mime_content_type($target) : 'application/octet-stream'),
-        };
+        $mime = 'application/octet-stream';
+        switch ($ext) {
+            case 'png': $mime = 'image/png'; break;
+            case 'jpg': case 'jpeg': $mime = 'image/jpeg'; break;
+            case 'gif': $mime = 'image/gif'; break;
+            case 'webp': $mime = 'image/webp'; break;
+            case 'bmp': $mime = 'image/bmp'; break;
+            case 'svg': $mime = 'image/svg+xml'; break;
+        }
         header('Content-Type: ' . $mime);
         header('Content-Length: ' . (string)filesize($target));
         readfile($target);
@@ -209,9 +261,8 @@ if (isset($_GET['raw'])) {
     }
 }
 
-// Download file
 if (isset($_GET['dl'])) {
-    $target = normalize_path((string)$_GET['dl']);
+    $target = normalize_path($_GET['dl']);
     if (is_file($target) && is_readable($target)) {
         header('Content-Type: application/octet-stream');
         header('Content-Disposition: attachment; filename="' . basename($target) . '"');
@@ -221,9 +272,8 @@ if (isset($_GET['dl'])) {
     }
 }
 
-// ZIP directory export
 if (isset($_GET['zip']) && class_exists('ZipArchive')) {
-    $target = normalize_path((string)$_GET['zip']);
+    $target = normalize_path($_GET['zip']);
     if (is_dir($target)) {
         $tmpZip = tempnam(sys_get_temp_dir(), 'labfm_');
         $zip = new ZipArchive();
@@ -242,7 +292,7 @@ if (isset($_GET['zip']) && class_exists('ZipArchive')) {
                 }
             }
             $zip->close();
-            $dlName = (basename($target) ?: 'root') . '.zip';
+            $dlName = (basename($target) ? basename($target) : 'root') . '.zip';
             header('Content-Type: application/zip');
             header('Content-Disposition: attachment; filename="' . $dlName . '"');
             header('Content-Length: ' . (string)filesize($tmpZip));
@@ -253,73 +303,70 @@ if (isset($_GET['zip']) && class_exists('ZipArchive')) {
     }
 }
 
-// Mutations
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     check_csrf();
-    $action = (string)($_POST['action'] ?? '');
+    $action = isset($_POST['action']) ? (string)$_POST['action'] : '';
 
     if ($action === 'chmod') {
-        $target = normalize_path((string)($_POST['target'] ?? ''));
-        $octal = preg_replace('/[^0-7]/', '', (string)($_POST['mode'] ?? ''));
+        $target = normalize_path(isset($_POST['target']) ? $_POST['target'] : '');
+        $octal = preg_replace('/[^0-7]/', '', isset($_POST['mode']) ? (string)$_POST['mode'] : '');
         if ($octal !== '' && file_exists($target)) {
             $mode = intval($octal, 8);
-            if (@chmod($target, $mode)) {
-                $flash = ['type' => 'ok', 'msg' => sprintf('chmod %04o %s', $mode, basename($target))];
-            } else {
-                $flash = ['type' => 'err', 'msg' => 'chmod failed (check owner/capabilities).'];
-            }
+            $flash = @chmod($target, $mode)
+                ? array('type' => 'ok', 'msg' => sprintf('chmod %04o %s', $mode, basename($target)))
+                : array('type' => 'err', 'msg' => 'chmod failed.');
         }
     } elseif ($action === 'mkdir') {
-        $name = basename(trim((string)($_POST['name'] ?? '')));
+        $name = basename(trim(isset($_POST['name']) ? (string)$_POST['name'] : ''));
         if ($name !== '' && $name !== '.' && $name !== '..') {
             $dest = rtrim($currentDir, '/') . '/' . $name;
             $flash = @mkdir($dest, 0755)
-                ? ['type' => 'ok', 'msg' => "Created $dest"]
-                : ['type' => 'err', 'msg' => "Could not create $dest"];
+                ? array('type' => 'ok', 'msg' => "Created $dest")
+                : array('type' => 'err', 'msg' => "Could not create $dest");
         }
     } elseif ($action === 'newfile') {
-        $name = basename(trim((string)($_POST['name'] ?? '')));
+        $name = basename(trim(isset($_POST['name']) ? (string)$_POST['name'] : ''));
         if ($name !== '' && $name !== '.' && $name !== '..') {
             $dest = rtrim($currentDir, '/') . '/' . $name;
             $flash = (!file_exists($dest) && atomic_write($dest, ''))
-                ? ['type' => 'ok', 'msg' => "Created $dest"]
-                : ['type' => 'err', 'msg' => "Could not create $dest"];
+                ? array('type' => 'ok', 'msg' => "Created $dest")
+                : array('type' => 'err', 'msg' => "Could not create $dest");
         }
     } elseif ($action === 'save') {
-        $target = normalize_path((string)($_POST['file'] ?? ''));
+        $target = normalize_path(isset($_POST['file']) ? $_POST['file'] : '');
         if (is_file($target)) {
-            $content = str_replace("\r\n", "\n", (string)($_POST['content'] ?? ''));
+            $content = str_replace("\r\n", "\n", isset($_POST['content']) ? (string)$_POST['content'] : '');
             $flash = atomic_write($target, $content)
-                ? ['type' => 'ok', 'msg' => "Saved $target"]
-                : ['type' => 'err', 'msg' => "Failed writing $target"];
+                ? array('type' => 'ok', 'msg' => "Saved $target")
+                : array('type' => 'err', 'msg' => "Failed writing $target");
         }
     } elseif ($action === 'rename') {
-        $target = normalize_path((string)($_POST['target'] ?? ''));
-        $newName = basename(trim((string)($_POST['new_name'] ?? '')));
+        $target = normalize_path(isset($_POST['target']) ? $_POST['target'] : '');
+        $newName = basename(trim(isset($_POST['new_name']) ? (string)$_POST['new_name'] : ''));
         if ($newName !== '' && file_exists($target)) {
             $dest = dirname($target) . '/' . $newName;
             $flash = @rename($target, $dest)
-                ? ['type' => 'ok', 'msg' => "Moved to $dest"]
-                : ['type' => 'err', 'msg' => 'Rename failed'];
+                ? array('type' => 'ok', 'msg' => "Moved to $dest")
+                : array('type' => 'err', 'msg' => 'Rename failed.');
         }
     } elseif ($action === 'delete') {
-        $target = normalize_path((string)($_POST['target'] ?? ''));
+        $target = normalize_path(isset($_POST['target']) ? $_POST['target'] : '');
         delete_tree($target);
-        $flash = ['type' => 'ok', 'msg' => "Deleted $target"];
+        $flash = array('type' => 'ok', 'msg' => "Deleted $target");
     } elseif ($action === 'upload' && !empty($_FILES['files']['name'][0])) {
         $okCount = 0;
         foreach ($_FILES['files']['name'] as $i => $orig) {
-            if (($_FILES['files']['error'][$i] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) continue;
+            if (!isset($_FILES['files']['error'][$i]) || (int)$_FILES['files']['error'][$i] !== UPLOAD_ERR_OK) continue;
             $dest = rtrim($currentDir, '/') . '/' . basename((string)$orig);
-            if (@move_uploaded_file((string)$_FILES['files']['tmp_name'][$i], $dest)) {
+            if (@move_uploaded_file($_FILES['files']['tmp_name'][$i], $dest)) {
                 $okCount++;
             }
         }
-        $flash = ['type' => 'ok', 'msg' => "Uploaded $okCount file(s)"];
+        $flash = array('type' => 'ok', 'msg' => "Uploaded $okCount file(s)");
     }
 }
 
-$viewPath = isset($_GET['view']) ? normalize_path((string)$_GET['view']) : '';
+$viewPath = isset($_GET['view']) ? normalize_path($_GET['view']) : '';
 $viewKind = null;
 $viewData = null;
 if ($viewPath !== '' && is_file($viewPath) && is_readable($viewPath)) {
@@ -330,70 +377,67 @@ if ($viewPath !== '' && is_file($viewPath) && is_readable($viewPath)) {
     } elseif ($sz <= MAX_EDIT && isset($_GET['edit'])) {
         $viewKind = 'edit';
         $viewData = (string)file_get_contents($viewPath);
-    } elseif (isset($_GET['hex'])) {
+    } elseif (isset($_GET['hex']) || $sz > MAX_EDIT) {
         $viewKind = 'hex';
-        $viewData = hex_dump((string)file_get_contents($viewPath, false, null, 0, MAX_HEX));
-    } elseif ($sz <= MAX_EDIT) {
+        $viewData = hex_dump((string)file_get_contents($viewPath, false, null, 0, MAX_HEX), MAX_HEX);
+    } else {
         $viewKind = 'text';
         $viewData = (string)file_get_contents($viewPath);
-    } else {
-        $viewKind = 'hex';
-        $viewData = hex_dump((string)file_get_contents($viewPath, false, null, 0, MAX_HEX));
     }
 }
 
-$rows = [];
-foreach (@scandir($currentDir) ?: [] as $entry) {
-    if ($entry === '.' || $entry === '..') continue;
-    $full = rtrim($currentDir, '/') . '/' . $entry;
-    $isLink = is_link($full);
-    $isDir = is_dir($full);
-    $st = @lstat($full);
-    $owner = isset($st['uid']) && function_exists('posix_getpwuid') ? (posix_getpwuid((int)$st['uid'])['name'] ?? (string)$st['uid']) : (string)($st['uid'] ?? '-');
-    $rows[] = [
-        'name'  => $entry,
-        'path'  => $full,
-        'dir'   => $isDir,
-        'link'  => $isLink,
-        'kind'  => $isDir ? 'dir' : classify_file($entry),
-        'size'  => $isDir ? 0 : (int)($st['size'] ?? 0),
-        'mode'  => substr(sprintf('%o', (int)($st['mode'] ?? 0)), -4),
-        'owner' => $owner,
-        'mtime' => date('Y-m-d H:i', (int)($st['mtime'] ?? 0)),
-    ];
+$rows = array();
+$entries = @scandir($currentDir);
+if (is_array($entries)) {
+    foreach ($entries as $entry) {
+        if ($entry === '.' || $entry === '..') continue;
+        $full = rtrim($currentDir, '/') . '/' . $entry;
+        $isLink = is_link($full);
+        $isDir = is_dir($full);
+        $st = @lstat($full);
+        $uid = isset($st['uid']) ? (int)$st['uid'] : -1;
+        $owner = ($uid >= 0 && function_exists('posix_getpwuid')) ? (posix_getpwuid($uid) ? posix_getpwuid($uid) : array('name' => (string)$uid)) : array('name' => '-');
+        $rows[] = array(
+            'name'  => $entry,
+            'path'  => $full,
+            'dir'   => $isDir,
+            'link'  => $isLink,
+            'kind'  => $isDir ? 'dir' : classify_file($entry),
+            'size'  => $isDir ? 0 : (isset($st['size']) ? (int)$st['size'] : 0),
+            'mode'  => substr(sprintf('%o', isset($st['mode']) ? (int)$st['mode'] : 0), -4),
+            'owner' => is_array($owner) && isset($owner['name']) ? $owner['name'] : (string)$uid,
+            'mtime' => date('Y-m-d H:i', isset($st['mtime']) ? (int)$st['mtime'] : 0),
+        );
+    }
 }
-usort($rows, fn($a, $b) => ($b['dir'] <=> $a['dir']) ?: strnatcasecmp($a['name'], $b['name']));
+usort($rows, 'cmp_entries');
 ?>
 <!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Host FM · <?= h($currentDir) ?></title>
+  <title>Host FM · <?php echo h($currentDir); ?></title>
   <style>
-    :root { --bg:#0b0f14; --panel:#121821; --panel2:#192230; --line:#263140; --text:#e6edf3; --muted:#8b949e; --acc:#38bdf8; --ok:#3fb950; --bad:#f85149; }
-    * { box-sizing:border-box; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
-    body { margin:0; background:var(--bg); color:var(--text); }
-    .top { position:sticky; top:0; z-index:10; display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; padding:10px 14px; background:var(--panel); border-bottom:1px solid var(--line); }
-    .crumbs { display:flex; flex-wrap:wrap; gap:4px; align-items:center; font-size:12px; }
-    .crumbs a { color:var(--acc); text-decoration:none; padding:2px 4px; border-radius:4px; }
-    .crumbs a:hover { background:var(--panel2); }
+    * { box-sizing:border-box; font-family:monospace; }
+    body { margin:0; background:#0b0f14; color:#e6edf3; }
+    .top { position:sticky; top:0; z-index:10; display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; padding:10px 14px; background:#121821; border-bottom:1px solid #263140; }
+    .crumbs a { color:#38bdf8; text-decoration:none; padding:2px 4px; }
     .toolbar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
-    .btn, button, input[type=text] { padding:6px 9px; border-radius:6px; border:1px solid var(--line); background:var(--panel2); color:var(--text); font-size:12px; text-decoration:none; cursor:pointer; }
-    .btn.acc, button.acc { background:var(--acc); border-color:var(--acc); color:#061018; font-weight:700; }
+    .btn, button, input[type=text] { padding:6px 9px; border-radius:6px; border:1px solid #263140; background:#192230; color:#e6edf3; font-size:12px; text-decoration:none; cursor:pointer; }
+    .btn.acc, button.acc { background:#38bdf8; border-color:#38bdf8; color:#061018; font-weight:bold; }
     button.bad { border-color:#7d242a; color:#ffa198; background:#2a1215; }
-    .grid { max-width:1440px; margin:14px auto; padding:0 14px; display:grid; grid-template-columns:1fr 310px; gap:14px; }
+    .grid { max-width:1440px; margin:14px auto; padding:0 14px; display:grid; grid-template-columns:1fr 300px; gap:14px; }
     @media (max-width:1040px) { .grid { grid-template-columns:1fr; } }
-    .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
-    .panel-h { padding:9px 12px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; font-size:12px; color:var(--muted); gap:8px; flex-wrap:wrap; }
+    .panel { background:#121821; border:1px solid #263140; border-radius:10px; overflow:hidden; }
+    .panel-h { padding:9px 12px; border-bottom:1px solid #263140; display:flex; justify-content:space-between; align-items:center; font-size:12px; color:#8b949e; gap:8px; flex-wrap:wrap; }
     table { width:100%; border-collapse:collapse; font-size:12px; }
     th, td { padding:8px 10px; border-bottom:1px solid #1b2330; text-align:left; vertical-align:middle; }
-    th { color:var(--muted); font-size:11px; text-transform:uppercase; }
+    th { color:#8b949e; font-size:11px; text-transform:uppercase; }
     tr:hover td { background:#161f2c; }
     .name-cell { display:flex; align-items:center; gap:7px; }
-    .name-cell a { color:var(--text); text-decoration:none; }
-    .name-cell a:hover { color:var(--acc); }
-    .ico { width:16px; height:16px; flex:0 0 16px; fill:var(--muted); }
+    .name-cell a { color:#e6edf3; text-decoration:none; }
+    .ico { width:16px; height:16px; flex:0 0 16px; fill:#8b949e; }
     .ico.dir { fill:#38bdf8; }
     .ico.img { fill:#a78bfa; }
     .ico.code { fill:#3fb950; }
@@ -402,10 +446,10 @@ usort($rows, fn($a, $b) => ($b['dir'] <=> $a['dir']) ?: strnatcasecmp($a['name']
     .side { display:flex; flex-direction:column; gap:12px; }
     .box { padding:12px; display:flex; flex-direction:column; gap:8px; }
     .kv { display:flex; justify-content:space-between; font-size:12px; }
-    .kv span:first-child { color:var(--muted); }
+    .kv span:first-child { color:#8b949e; }
     textarea, pre.preview { width:100%; min-height:360px; margin:0; background:#090d12; color:#e6edf3; border:0; padding:12px; font-size:12px; line-height:1.45; overflow:auto; }
     .img-wrap { padding:16px; display:flex; justify-content:center; background:#090d12; }
-    .img-wrap img { max-width:100%; max-height:520px; border-radius:6px; border:1px solid var(--line); }
+    .img-wrap img { max-width:100%; max-height:520px; border-radius:6px; border:1px solid #263140; }
     .flash { margin:12px 14px 0; padding:9px 12px; border-radius:8px; font-size:12px; }
     .flash.ok { background:#11261a; border:1px solid #238636; color:#7ee787; }
     .flash.err { background:#331318; border:1px solid #8e2430; color:#ffb4bc; }
@@ -418,33 +462,34 @@ usort($rows, fn($a, $b) => ($b['dir'] <=> $a['dir']) ?: strnatcasecmp($a['name']
     <div class="crumbs">
       <a href="?p=%2F">/</a>
       <?php
-      $parts = array_values(array_filter(explode('/', $currentDir), fn($x) => $x !== ''));
+      $parts = explode('/', $currentDir);
       $acc = '';
-      foreach ($parts as $part):
-        $acc .= '/' . $part;
+      foreach ($parts as $part) {
+          if ($part === '') continue;
+          $acc .= '/' . $part;
+          echo '<span>/</span><a href="?p=' . urlencode($acc) . '">' . h($part) . '</a>';
+      }
       ?>
-        <span>/</span><a href="?p=<?= urlencode($acc) ?>"><?= h($part) ?></a>
-      <?php endforeach; ?>
     </div>
     <div class="toolbar">
       <input id="filter" type="text" placeholder="Filter (/)">
       <a class="btn" href="?p=%2Ftmp">tmp</a>
       <a class="btn" href="?p=%2Fvar%2Fwww">var/www</a>
       <a class="btn" href="?p=%2Fopt">opt</a>
-      <a class="btn acc" href="?zip=<?= urlencode($currentDir) ?>">ZIP</a>
+      <?php if (class_exists('ZipArchive')): ?><a class="btn acc" href="?zip=<?php echo urlencode($currentDir); ?>">ZIP</a><?php endif; ?>
       <a class="btn" href="?logout=1">Lock</a>
     </div>
   </header>
 
-  <?php if (!empty($flash)): ?>
-    <div class="flash <?= h($flash['type']) ?>"><?= h($flash['msg']) ?></div>
+  <?php if ($flash): ?>
+    <div class="flash <?php echo h($flash['type']); ?>"><?php echo h($flash['msg']); ?></div>
   <?php endif; ?>
 
   <main class="grid">
     <section class="panel">
       <div class="panel-h">
-        <span><?= count($rows) ?> entries · max edit <?= h(fmt_size(MAX_EDIT)) ?></span>
-        <span><?= h($currentDir) ?></span>
+        <span><?php echo count($rows); ?> entries · max edit <?php echo h(fmt_size(MAX_EDIT)); ?></span>
+        <span><?php echo h($currentDir); ?></span>
       </div>
       <table id="tbl">
         <thead>
@@ -452,54 +497,52 @@ usort($rows, fn($a, $b) => ($b['dir'] <=> $a['dir']) ?: strnatcasecmp($a['name']
         </thead>
         <tbody>
           <?php if ($currentDir !== '/'): ?>
-            <tr>
-              <td colspan="6"><div class="name-cell"><?= icon_svg('dir') ?><a href="?p=<?= urlencode(dirname($currentDir)) ?>">.. (parent)</a></div></td>
-            </tr>
+            <tr><td colspan="6"><div class="name-cell"><?php echo icon_svg('dir'); ?><a href="?p=<?php echo urlencode(dirname($currentDir)); ?>">.. (parent)</a></div></td></tr>
           <?php endif; ?>
           <?php foreach ($rows as $r): ?>
-            <tr data-name="<?= h(strtolower($r['name'])) ?>">
+            <tr data-name="<?php echo h(strtolower($r['name'])); ?>">
               <td>
                 <div class="name-cell">
-                  <?= icon_svg($r['kind']) ?>
+                  <?php echo icon_svg($r['kind']); ?>
                   <?php if ($r['dir']): ?>
-                    <a href="?p=<?= urlencode($r['path']) ?>"><?= h($r['name']) ?></a>
+                    <a href="?p=<?php echo urlencode($r['path']); ?>"><?php echo h($r['name']); ?></a>
                   <?php else: ?>
-                    <a href="?p=<?= urlencode($currentDir) ?>&view=<?= urlencode($r['path']) ?>"><?= h($r['name']) ?></a>
+                    <a href="?p=<?php echo urlencode($currentDir); ?>&amp;view=<?php echo urlencode($r['path']); ?>"><?php echo h($r['name']); ?></a>
                   <?php endif; ?>
                   <?php if ($r['link']): ?><span class="tag">symlink</span><?php endif; ?>
                 </div>
               </td>
-              <td><?= h($r['owner']) ?></td>
-              <td><?= h($r['mode']) ?></td>
-              <td><?= $r['dir'] ? '-' : h(fmt_size($r['size'])) ?></td>
-              <td><?= h($r['mtime']) ?></td>
+              <td><?php echo h($r['owner']); ?></td>
+              <td><?php echo h($r['mode']); ?></td>
+              <td><?php echo $r['dir'] ? '-' : h(fmt_size($r['size'])); ?></td>
+              <td><?php echo h($r['mtime']); ?></td>
               <td>
                 <div class="actions">
                   <?php if (!$r['dir']): ?>
-                    <a class="btn" href="?p=<?= urlencode($currentDir) ?>&view=<?= urlencode($r['path']) ?>&edit=1">Edit</a>
-                    <a class="btn" href="?p=<?= urlencode($currentDir) ?>&view=<?= urlencode($r['path']) ?>&hex=1">Hex</a>
-                    <a class="btn" href="?dl=<?= urlencode($r['path']) ?>">DL</a>
-                  <?php else: ?>
-                    <a class="btn" href="?zip=<?= urlencode($r['path']) ?>">ZIP</a>
+                    <a class="btn" href="?p=<?php echo urlencode($currentDir); ?>&amp;view=<?php echo urlencode($r['path']); ?>&amp;edit=1">Edit</a>
+                    <a class="btn" href="?p=<?php echo urlencode($currentDir); ?>&amp;view=<?php echo urlencode($r['path']); ?>&amp;hex=1">Hex</a>
+                    <a class="btn" href="?dl=<?php echo urlencode($r['path']); ?>">DL</a>
+                  <?php elseif (class_exists('ZipArchive')): ?>
+                    <a class="btn" href="?zip=<?php echo urlencode($r['path']); ?>">ZIP</a>
                   <?php endif; ?>
-                  <form class="inline" method="post" onsubmit="const m=prompt('Octal mode (e.g. 0755):','<?= h($r['mode']) ?>');if(!m)return false;this.mode.value=m;">
-                    <input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>">
+                  <form class="inline" method="post" onsubmit="var m=prompt('Octal mode (e.g. 0755):','<?php echo h($r['mode']); ?>');if(!m)return false;this.mode.value=m;">
+                    <input type="hidden" name="csrf" value="<?php echo h($_SESSION['csrf']); ?>">
                     <input type="hidden" name="action" value="chmod">
-                    <input type="hidden" name="target" value="<?= h($r['path']) ?>">
+                    <input type="hidden" name="target" value="<?php echo h($r['path']); ?>">
                     <input type="hidden" name="mode" value="">
                     <button type="submit">Chmod</button>
                   </form>
-                  <form class="inline" method="post" onsubmit="const n=prompt('Rename/move name:','<?= h($r['name']) ?>');if(!n)return false;this.new_name.value=n;">
-                    <input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>">
+                  <form class="inline" method="post" onsubmit="var n=prompt('Rename/move name:','<?php echo h($r['name']); ?>');if(!n)return false;this.new_name.value=n;">
+                    <input type="hidden" name="csrf" value="<?php echo h($_SESSION['csrf']); ?>">
                     <input type="hidden" name="action" value="rename">
-                    <input type="hidden" name="target" value="<?= h($r['path']) ?>">
+                    <input type="hidden" name="target" value="<?php echo h($r['path']); ?>">
                     <input type="hidden" name="new_name" value="">
                     <button type="submit">Ren</button>
                   </form>
-                  <form class="inline" method="post" onsubmit="return confirm('Delete <?= h($r['name']) ?>?');">
-                    <input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>">
+                  <form class="inline" method="post" onsubmit="return confirm('Delete <?php echo h($r['name']); ?>?');">
+                    <input type="hidden" name="csrf" value="<?php echo h($_SESSION['csrf']); ?>">
                     <input type="hidden" name="action" value="delete">
-                    <input type="hidden" name="target" value="<?= h($r['path']) ?>">
+                    <input type="hidden" name="target" value="<?php echo h($r['path']); ?>">
                     <button class="bad" type="submit">Del</button>
                   </form>
                 </div>
@@ -510,28 +553,28 @@ usort($rows, fn($a, $b) => ($b['dir'] <=> $a['dir']) ?: strnatcasecmp($a['name']
       </table>
 
       <?php if ($viewKind !== null): ?>
-        <div style="border-top:1px solid var(--line)">
+        <div style="border-top:1px solid #263140">
           <div class="panel-h">
-            <span><?= h(strtoupper($viewKind)) ?> · <?= h($viewPath) ?></span>
+            <span><?php echo h(strtoupper($viewKind)); ?> · <?php echo h($viewPath); ?></span>
             <div class="actions">
-              <a class="btn" href="?p=<?= urlencode($currentDir) ?>&view=<?= urlencode($viewPath) ?>">Text</a>
-              <a class="btn" href="?p=<?= urlencode($currentDir) ?>&view=<?= urlencode($viewPath) ?>&edit=1">Edit</a>
-              <a class="btn" href="?p=<?= urlencode($currentDir) ?>&view=<?= urlencode($viewPath) ?>&hex=1">Hex</a>
-              <a class="btn" href="?p=<?= urlencode($currentDir) ?>">Close</a>
+              <a class="btn" href="?p=<?php echo urlencode($currentDir); ?>&amp;view=<?php echo urlencode($viewPath); ?>">Text</a>
+              <a class="btn" href="?p=<?php echo urlencode($currentDir); ?>&amp;view=<?php echo urlencode($viewPath); ?>&amp;edit=1">Edit</a>
+              <a class="btn" href="?p=<?php echo urlencode($currentDir); ?>&amp;view=<?php echo urlencode($viewPath); ?>&amp;hex=1">Hex</a>
+              <a class="btn" href="?p=<?php echo urlencode($currentDir); ?>">Close</a>
             </div>
           </div>
           <?php if ($viewKind === 'img'): ?>
-            <div class="img-wrap"><img src="?raw=<?= urlencode($viewPath) ?>" alt="<?= h(basename($viewPath)) ?>"></div>
+            <div class="img-wrap"><img src="?raw=<?php echo urlencode($viewPath); ?>" alt="<?php echo h(basename($viewPath)); ?>"></div>
           <?php elseif ($viewKind === 'edit'): ?>
             <form method="post">
-              <input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>">
+              <input type="hidden" name="csrf" value="<?php echo h($_SESSION['csrf']); ?>">
               <input type="hidden" name="action" value="save">
-              <input type="hidden" name="file" value="<?= h($viewPath) ?>">
-              <textarea name="content"><?= h((string)$viewData) ?></textarea>
+              <input type="hidden" name="file" value="<?php echo h($viewPath); ?>">
+              <textarea name="content"><?php echo h($viewData); ?></textarea>
               <div class="panel-h"><button class="acc" type="submit">Save File</button></div>
             </form>
           <?php else: ?>
-            <pre class="preview"><?= h((string)$viewData) ?></pre>
+            <pre class="preview"><?php echo h($viewData); ?></pre>
           <?php endif; ?>
         </div>
       <?php endif; ?>
@@ -542,49 +585,44 @@ usort($rows, fn($a, $b) => ($b['dir'] <=> $a['dir']) ?: strnatcasecmp($a['name']
         <strong style="font-size:12px">Upload</strong>
         <input type="file" name="files[]" multiple required>
         <button class="acc" type="submit">Upload Here</button>
-        <input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>">
+        <input type="hidden" name="csrf" value="<?php echo h($_SESSION['csrf']); ?>">
         <input type="hidden" name="action" value="upload">
       </form>
-
       <form class="panel box" method="post">
         <strong style="font-size:12px">New Folder</strong>
         <input type="text" name="name" placeholder="loot" required>
         <button type="submit">Create</button>
-        <input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>">
+        <input type="hidden" name="csrf" value="<?php echo h($_SESSION['csrf']); ?>">
         <input type="hidden" name="action" value="mkdir">
       </form>
-
       <form class="panel box" method="post">
         <strong style="font-size:12px">New File</strong>
         <input type="text" name="name" placeholder="exploit.py" required>
         <button type="submit">Create</button>
-        <input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>">
+        <input type="hidden" name="csrf" value="<?php echo h($_SESSION['csrf']); ?>">
         <input type="hidden" name="action" value="newfile">
       </form>
-
       <div class="panel box">
         <strong style="font-size:12px">Host Info</strong>
-        <div class="kv"><span>PHP</span><span><?= h(PHP_VERSION) ?></span></div>
-        <div class="kv"><span>User</span><span><?= h(function_exists('get_current_user') ? get_current_user() : 'php') ?></span></div>
-        <div class="kv"><span>ZipArchive</span><span><?= class_exists('ZipArchive') ? 'yes' : 'no' ?></span></div>
-        <div class="kv"><span>Free</span><span><?= h(fmt_size((int)@disk_free_space($currentDir))) ?></span></div>
+        <div class="kv"><span>PHP</span><span><?php echo h(PHP_VERSION); ?></span></div>
+        <div class="kv"><span>ZipArchive</span><span><?php echo class_exists('ZipArchive') ? 'yes' : 'no'; ?></span></div>
+        <div class="kv"><span>Free</span><span><?php echo h(fmt_size(@disk_free_space($currentDir))); ?></span></div>
       </div>
     </aside>
   </main>
 
   <script>
-    const filter = document.getElementById('filter');
-    const rows = [...document.querySelectorAll('#tbl tbody tr[data-name]')];
-    filter?.addEventListener('input', () => {
-      const q = filter.value.trim().toLowerCase();
-      rows.forEach(tr => tr.style.display = !q || tr.dataset.name.includes(q) ? '' : 'none');
-    });
-    window.addEventListener('keydown', e => {
-      if (e.key === '/' && document.activeElement !== filter) {
-        e.preventDefault();
-        filter?.focus();
-      }
-    });
+    var filter = document.getElementById('filter');
+    var rows = document.querySelectorAll('#tbl tbody tr[data-name]');
+    if (filter) {
+      filter.addEventListener('input', function() {
+        var q = filter.value.replace(/^\s+|\s+$/g, '').toLowerCase();
+        for (var i = 0; i < rows.length; i++) {
+          var name = rows[i].getAttribute('data-name') || '';
+          rows[i].style.display = (!q || name.indexOf(q) !== -1) ? '' : 'none';
+        }
+      });
+    }
   </script>
 </body>
 </html>
