@@ -1,0 +1,3111 @@
+<?php
+/**
+ * Single-File PHP File Manager Pro — Part 1 of 2 (Backend + <head>/CSS)
+ * Compatibility: PHP 5.3 through PHP 8.x | Linux, macOS & Windows
+ */
+
+if (function_exists('error_reporting')) {
+    @error_reporting(E_ALL & ~E_NOTICE & ~E_DEPRECATED & ~E_STRICT);
+}
+if (function_exists('ini_set')) {
+    @ini_set('display_errors', '0');
+}
+
+// ==================== CONFIGURATION ====================
+$FM_CONFIG = array(
+    // Change immediately! Supports plain text, 'sha256:<hex>', or PHP 5.5+ password_hash()
+    'password'           => 'admin123',
+    // Default directory on first open (dirname(__FILE__) = folder holding this script)
+    'root_dir'           => dirname(__FILE__),
+    // false = full server browsing (up to / or Windows drives) | true = jail inside root_dir
+    'restrict_to_root'   => false,
+    // Protect this script from accidental delete/rename/overwrite
+    'protect_self'       => true,
+    // Session cookie name
+    'session_name'       => 'fm_pro_sess',
+    // Max editable file size (5 MB)
+    'max_edit_bytes'     => 5242880,
+    // Max remote download size (100 MB)
+    'remote_max_bytes'   => 104857600,
+    // Block loopback/private IP ranges in remote URL fetcher (set true on public hosts)
+    'block_private_ips'  => false,
+    // Default SSL verification for remote fetch (can be toggled per request in UI for old PHP 5)
+    'remote_ssl_default' => true,
+    // Show dotfiles by default
+    'show_hidden'        => true,
+    // Optional PHP timezone fallback
+    'timezone'           => 'UTC'
+);
+// =======================================================
+
+// OS & runtime constants
+if (!defined('FM_IS_WIN')) {
+    $fm_os_str = defined('PHP_OS') ? PHP_OS : '';
+    define('FM_IS_WIN', (DIRECTORY_SEPARATOR === '\\') || (strtoupper(substr($fm_os_str, 0, 3)) === 'WIN'));
+}
+if (!defined('FM_SELF_FILE')) {
+    $fm_rp = function_exists('realpath') ? @realpath(__FILE__) : __FILE__;
+    define('FM_SELF_FILE', ($fm_rp !== false) ? $fm_rp : __FILE__);
+}
+
+// Disabled-functions cache (catches shared hosts that disable built-ins)
+$GLOBALS['FM_DISABLED_FNS'] = array();
+if (function_exists('ini_get')) {
+    $fm_df_raw = (string)@ini_get('disable_functions');
+    if ($fm_df_raw !== '') {
+        $fm_df_parts = explode(',', $fm_df_raw);
+        foreach ($fm_df_parts as $fm_fn_name) {
+            $fm_fn_clean = strtolower(trim($fm_fn_name));
+            if ($fm_fn_clean !== '') {
+                $GLOBALS['FM_DISABLED_FNS'][$fm_fn_clean] = true;
+            }
+        }
+    }
+}
+
+function fm_fn($name) {
+    $key = strtolower((string)$name);
+    if (isset($GLOBALS['FM_DISABLED_FNS'][$key])) return false;
+    return function_exists($name);
+}
+
+if (fm_fn('date_default_timezone_set') && fm_fn('ini_get')) {
+    $fm_tz = @ini_get('date.timezone');
+    if ($fm_tz === false || $fm_tz === '') {
+        @date_default_timezone_set($FM_CONFIG['timezone']);
+    }
+}
+
+// Legacy magic_quotes cleanup on PHP < 7.4
+function fm_stripslashes_deep($val) {
+    return is_array($val) ? array_map('fm_stripslashes_deep', $val) : stripslashes((string)$val);
+}
+if (version_compare(PHP_VERSION, '7.4.0', '<') && fm_fn('get_magic_quotes_gpc') && @get_magic_quotes_gpc()) {
+    $_GET    = fm_stripslashes_deep($_GET);
+    $_POST   = fm_stripslashes_deep($_POST);
+    $_COOKIE = fm_stripslashes_deep($_COOKIE);
+}
+
+// Safe session start
+if (fm_fn('session_start')) {
+    if (fm_fn('session_name') && !fm_fn('headers_sent')) {
+        @session_name($FM_CONFIG['session_name']);
+    } elseif (fm_fn('session_name') && !@headers_sent()) {
+        @session_name($FM_CONFIG['session_name']);
+    }
+    if (!isset($_SESSION) && (!fm_fn('headers_sent') || !@headers_sent())) {
+        @session_start();
+    }
+}
+if (!isset($_SESSION) || !is_array($_SESSION)) {
+    $_SESSION = array();
+}
+
+// ---------- Null-Safe & PHP 5.3-8.x Helpers ----------
+function fm_str($val, $default = '') {
+    if ($val === null || $val === false || is_array($val) || is_object($val)) {
+        return (string)$default;
+    }
+    return (string)$val;
+}
+
+function fm_get($arr, $key, $default = '') {
+    if (!is_array($arr) || !array_key_exists($key, $arr) || $arr[$key] === null) {
+        return $default;
+    }
+    return $arr[$key];
+}
+
+function fm_esc($str) {
+    $s = fm_str($str, '');
+    $flags = ENT_QUOTES;
+    if (defined('ENT_SUBSTITUTE')) {
+        $flags = $flags | ENT_SUBSTITUTE;
+    } elseif (defined('ENT_IGNORE')) {
+        $flags = $flags | ENT_IGNORE;
+    }
+    $out = @htmlspecialchars($s, $flags, 'UTF-8');
+    if ($out === '' && $s !== '') {
+        // Fallback for invalid byte sequences on PHP 5.3 without ENT_SUBSTITUTE
+        $out = @htmlspecialchars($s, ENT_QUOTES, 'ISO-8859-1');
+    }
+    return $out;
+}
+
+function fm_basename($path) {
+    $p = str_replace("\0", '', fm_str($path, ''));
+    $p = rtrim($p, "/\\");
+    if ($p === '') return '';
+    // Handle both slash styles regardless of host OS
+    $parts = preg_split('/[\/\\\\]+/', $p);
+    if (!is_array($parts) || empty($parts)) return '';
+    return (string)end($parts);
+}
+
+function fm_clean_filename($name) {
+    $n = fm_basename($name);
+    if ($n === '.' || $n === '..' || $n === '') return '';
+    // Strip Windows illegal filename characters on Windows hosts
+    if (FM_IS_WIN) {
+        $n = str_replace(array('<', '>', ':', '"', '|', '?', '*'), '', $n);
+        $n = rtrim($n, ". ");
+    }
+    return $n;
+}
+
+function fm_norm_compare($path) {
+    $p = str_replace('\\', '/', fm_str($path, ''));
+    $p = rtrim($p, '/');
+    if ($p === '') $p = '/';
+    if (FM_IS_WIN) {
+        $p = strtolower($p);
+        if (strlen($p) === 2 && ctype_alpha($p[0]) && $p[1] === ':') {
+            $p .= '/';
+        }
+    }
+    return $p;
+}
+
+function fm_is_fs_root($path) {
+    $p = str_replace('\\', '/', fm_str($path, ''));
+    if ($p === '/' || $p === '') return true;
+    if (FM_IS_WIN && preg_match('/^[a-zA-Z]:\/?$/', $p)) return true;
+    return false;
+}
+
+function fm_is_same_path($a, $b) {
+    return fm_norm_compare($a) === fm_norm_compare($b);
+}
+
+function fm_is_inside($child, $parent) {
+    $c = fm_norm_compare($child);
+    $p = fm_norm_compare($parent);
+    if ($c === $p) return true;
+    $prefix = ($p === '/' || (FM_IS_WIN && preg_match('/^[a-z]:\/$/', $p))) ? $p : ($p . '/');
+    return strpos($c, $prefix) === 0;
+}
+
+function fm_parent_dir($path) {
+    $p = fm_str($path, '');
+    if (fm_is_fs_root($p)) return '';
+    $norm = rtrim(str_replace('\\', '/', $p), '/');
+    $pos = strrpos($norm, '/');
+    if ($pos === false) return '';
+    $up = substr($norm, 0, $pos);
+    if (FM_IS_WIN) {
+        if (preg_match('/^[a-zA-Z]:$/', $up)) return $up . '\\';
+        return str_replace('/', '\\', $up);
+    }
+    return ($up === '') ? '/' : $up;
+}
+
+function fm_win_drives() {
+    if (!FM_IS_WIN) return array();
+    $drives = array();
+    $letters = range('C', 'Z');
+    foreach ($letters as $ltr) {
+        $drv = $ltr . ':\\';
+        if (@is_dir($drv)) {
+            $drives[] = $drv;
+        }
+    }
+    return $drives;
+}
+
+function fm_is_self_protected($path) {
+    global $FM_CONFIG;
+    if (empty($FM_CONFIG['protect_self'])) return false;
+    $rp = fm_fn('realpath') ? @realpath($path) : $path;
+    if ($rp === false) $rp = $path;
+    return fm_is_same_path($rp, FM_SELF_FILE);
+}
+
+function fm_safe_eq($known, $user) {
+    $known = fm_str($known, '');
+    $user  = fm_str($user, '');
+    if (fm_fn('hash_equals')) return hash_equals($known, $user);
+    $lk = strlen($known);
+    if ($lk !== strlen($user)) return false;
+    $diff = 0;
+    for ($i = 0; $i < $lk; $i++) {
+        $diff |= ord($known[$i]) ^ ord($user[$i]);
+    }
+    return $diff === 0;
+}
+
+function fm_verify_password($entered, $configured) {
+    $entered    = fm_str($entered, '');
+    $configured = fm_str($configured, '');
+    if ($configured === '') return false;
+    if (strpos($configured, '$2y$') === 0 || strpos($configured, '$argon2') === 0) {
+        return fm_fn('password_verify') ? password_verify($entered, $configured) : false;
+    }
+    if (strpos($configured, 'sha256:') === 0 && fm_fn('hash')) {
+        return fm_safe_eq(substr($configured, 7), hash('sha256', $entered));
+    }
+    if (fm_fn('hash')) {
+        return fm_safe_eq(hash('sha256', $configured), hash('sha256', $entered));
+    }
+    return fm_safe_eq(sha1($configured), sha1($entered));
+}
+
+function fm_random_token($bytes = 16) {
+    if (fm_fn('random_bytes')) {
+        try { return bin2hex(random_bytes($bytes)); } catch (Exception $e) {}
+    }
+    if (fm_fn('openssl_random_pseudo_bytes')) {
+        $raw = @openssl_random_pseudo_bytes($bytes);
+        if ($raw !== false) return bin2hex($raw);
+    }
+    return md5(uniqid((string)mt_rand(), true) . microtime(true));
+}
+
+if (empty($_SESSION['fm_csrf'])) {
+    $_SESSION['fm_csrf'] = fm_random_token(16);
+}
+$csrf_token = fm_str($_SESSION['fm_csrf'], '');
+
+function fm_check_csrf($tok) {
+    global $csrf_token;
+    $t = fm_str($tok, '');
+    return ($t !== '' && $csrf_token !== '' && fm_safe_eq($csrf_token, $t));
+}
+
+function fm_json_out($arr) {
+    if (fm_fn('ob_get_level')) {
+        while (@ob_get_level() > 0) @ob_end_clean();
+    }
+    if (!fm_fn('headers_sent') || !@headers_sent()) {
+        header('Content-Type: application/json; charset=UTF-8');
+        header('Cache-Control: no-store');
+    }
+    echo json_encode($arr);
+    exit;
+}
+
+function fm_fmt_bytes($bytes, $prec = 2) {
+    if (!is_numeric($bytes) || (float)$bytes <= 0) return '0 B';
+    $b = (float)$bytes;
+    $units = array('B', 'KB', 'MB', 'GB', 'TB', 'PB');
+    $pow = (int)floor(log($b) / log(1024));
+    $pow = min(max($pow, 0), count($units) - 1);
+    return round($b / pow(1024, $pow), $prec) . ' ' . $units[$pow];
+}
+
+function fm_perms_oct($path) {
+    if (!fm_fn('fileperms')) return '----';
+    $p = @fileperms($path);
+    return ($p === false) ? '----' : substr(sprintf('%o', $p), -4);
+}
+
+function fm_perms_sym($path) {
+    if (!fm_fn('fileperms')) return '----------';
+    $p = @fileperms($path);
+    if ($p === false) return '----------';
+    if (($p & 0xC000) == 0xC000) $t = 's';
+    elseif (($p & 0xA000) == 0xA000) $t = 'l';
+    elseif (($p & 0x8000) == 0x8000) $t = '-';
+    elseif (($p & 0x6000) == 0x6000) $t = 'b';
+    elseif (($p & 0x4000) == 0x4000) $t = 'd';
+    elseif (($p & 0x2000) == 0x2000) $t = 'c';
+    elseif (($p & 0x1000) == 0x1000) $t = 'p';
+    else $t = 'u';
+    $s  = (($p & 0x0100) ? 'r' : '-') . (($p & 0x0080) ? 'w' : '-') . (($p & 0x0040) ? (($p & 0x0800) ? 's' : 'x') : (($p & 0x0800) ? 'S' : '-'));
+    $s .= (($p & 0x0020) ? 'r' : '-') . (($p & 0x0010) ? 'w' : '-') . (($p & 0x0008) ? (($p & 0x0400) ? 's' : 'x') : (($p & 0x0400) ? 'S' : '-'));
+    $s .= (($p & 0x0004) ? 'r' : '-') . (($p & 0x0002) ? 'w' : '-') . (($p & 0x0001) ? (($p & 0x0200) ? 't' : 'x') : (($p & 0x0200) ? 'T' : '-'));
+    return $t . $s;
+}
+
+// ---------- Encoding & Line-Ending Normalization Helpers ----------
+function fm_has_bom($data) {
+    $d = fm_str($data, '');
+    if (strncmp($d, "\xEF\xBB\xBF", 3) === 0) return 'UTF-8';
+    if (strncmp($d, "\xFF\xFE", 2) === 0)     return 'UTF-16LE';
+    if (strncmp($d, "\xFE\xFF", 2) === 0)     return 'UTF-16BE';
+    return '';
+}
+
+function fm_strip_bom($data) {
+    $bom = fm_has_bom($data);
+    if ($bom === 'UTF-8')    return substr($data, 3);
+    if ($bom === 'UTF-16LE' || $bom === 'UTF-16BE') return substr($data, 2);
+    return $data;
+}
+
+function fm_detect_eol($data) {
+    $d = fm_str($data, '');
+    $crlf = substr_count($d, "\r\n");
+    $lf   = substr_count($d, "\n") - $crlf;
+    $cr   = substr_count($d, "\r") - $crlf;
+    if ($crlf > $lf && $crlf > $cr) return 'CRLF';
+    if ($cr > $lf && $cr > $crlf)   return 'CR';
+    return 'LF';
+}
+
+function fm_norm_eol($data, $target = 'LF') {
+    $d = str_replace(array("\r\n", "\r"), "\n", fm_str($data, ''));
+    if ($target === 'CRLF') return str_replace("\n", "\r\n", $d);
+    if ($target === 'CR')   return str_replace("\n", "\r", $d);
+    return $d;
+}
+
+function fm_detect_encoding($data) {
+    $d = fm_str($data, '');
+    if ($d === '') return 'UTF-8';
+    $bom = fm_has_bom($d);
+    if ($bom !== '') return $bom;
+    if (fm_fn('mb_detect_encoding')) {
+        $det = @mb_detect_encoding($d, array('UTF-8', 'ASCII', 'ISO-8859-1', 'Windows-1252', 'SJIS', 'EUC-JP'), true);
+        if ($det !== false && $det !== '') {
+            return ($det === 'ASCII') ? 'UTF-8' : strtoupper($det);
+        }
+    }
+    if (@preg_match('//u', $d) === 1) return 'UTF-8';
+    return 'WINDOWS-1252';
+}
+
+function fm_convert_enc($data, $from, $to) {
+    $d = fm_str($data, '');
+    $from_u = strtoupper(fm_str($from, 'UTF-8'));
+    $to_u   = strtoupper(fm_str($to, 'UTF-8'));
+    if ($d === '' || $from_u === $to_u) return $d;
+    if (fm_fn('mb_convert_encoding')) {
+        $res = @mb_convert_encoding($d, $to_u, $from_u);
+        if ($res !== false) return $res;
+    }
+    if (fm_fn('iconv')) {
+        $res = @iconv($from_u, $to_u . '//TRANSLIT//IGNORE', $d);
+        if ($res !== false) return $res;
+    }
+    if (version_compare(PHP_VERSION, '8.2.0', '<')) {
+        if ($from_u === 'ISO-8859-1' && $to_u === 'UTF-8' && fm_fn('utf8_encode')) return utf8_encode($d);
+        if ($from_u === 'UTF-8' && $to_u === 'ISO-8859-1' && fm_fn('utf8_decode')) return utf8_decode($d);
+    }
+    return $d;
+}
+
+// ---------- File Operations ----------
+function fm_rrmdir($path) {
+    if (!file_exists($path) && !is_link($path)) return true;
+    if (fm_is_fs_root($path) || fm_is_self_protected($path)) return false;
+    if (is_link($path) || !is_dir($path)) return fm_fn('unlink') ? @unlink($path) : false;
+    if (!fm_fn('scandir')) return false;
+    $list = @scandir($path);
+    if (!is_array($list)) return false;
+    foreach ($list as $item) {
+        if ($item === '.' || $item === '..') continue;
+        if (!fm_rrmdir($path . DIRECTORY_SEPARATOR . $item)) return false;
+    }
+    return fm_fn('rmdir') ? @rmdir($path) : false;
+}
+
+function fm_rcopy($src, $dst) {
+    if (!file_exists($src)) return false;
+    if (is_dir($src)) {
+        // Prevent copying a directory into itself
+        if (fm_is_inside($dst, $src)) return false;
+        if (!is_dir($dst) && (!fm_fn('mkdir') || !@mkdir($dst, 0755, true))) return false;
+        if (!fm_fn('scandir')) return false;
+        $list = @scandir($src);
+        if (!is_array($list)) return false;
+        foreach ($list as $item) {
+            if ($item === '.' || $item === '..') continue;
+            if (!fm_rcopy($src . DIRECTORY_SEPARATOR . $item, $dst . DIRECTORY_SEPARATOR . $item)) return false;
+        }
+        return true;
+    }
+    return fm_fn('copy') ? @copy($src, $dst) : false;
+}
+
+function fm_rchmod($path, $mode) {
+    $ok = fm_fn('chmod') ? @chmod($path, $mode) : false;
+    if (is_dir($path) && !is_link($path) && fm_fn('scandir')) {
+        $list = @scandir($path);
+        if (is_array($list)) {
+            foreach ($list as $item) {
+                if ($item === '.' || $item === '..') continue;
+                if (!fm_rchmod($path . DIRECTORY_SEPARATOR . $item, $mode)) $ok = false;
+            }
+        }
+    }
+    return $ok;
+}
+
+function fm_add_to_zip($zip, $source, $base_prefix, $dest_zip_real) {
+    $rp = fm_fn('realpath') ? @realpath($source) : $source;
+    if ($rp === false) return false;
+    // Prevent zipping destination archive into itself
+    if ($dest_zip_real !== '' && fm_is_same_path($rp, $dest_zip_real)) return true;
+    $name = fm_basename($rp);
+    if (is_file($rp) && is_readable($rp)) {
+        $entry = ($base_prefix !== '') ? ($base_prefix . '/' . $name) : $name;
+        return $zip->addFile($rp, $entry);
+    }
+    if (is_dir($rp) && fm_fn('scandir')) {
+        $dir_entry = ($base_prefix !== '') ? ($base_prefix . '/' . $name) : $name;
+        $zip->addEmptyDir($dir_entry);
+        $list = @scandir($rp);
+        if (!is_array($list)) return false;
+        foreach ($list as $item) {
+            if ($item === '.' || $item === '..') continue;
+            fm_add_to_zip($zip, $rp . DIRECTORY_SEPARATOR . $item, $dir_entry, $dest_zip_real);
+        }
+        return true;
+    }
+    return false;
+}
+
+function fm_zip_items($paths, $dest_zip) {
+    if (!class_exists('ZipArchive')) return false;
+    try {
+        $zip = new ZipArchive();
+        if ($zip->open($dest_zip, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) return false;
+        $dest_rp = (fm_fn('realpath') && file_exists($dest_zip)) ? @realpath($dest_zip) : $dest_zip;
+        $dest_str = ($dest_rp === false) ? '' : $dest_rp;
+        foreach ($paths as $p) {
+            if (file_exists($p)) fm_add_to_zip($zip, $p, '', $dest_str);
+        }
+        return $zip->close();
+    } catch (Exception $e) {
+        return false;
+    }
+}
+
+function fm_unique_dest($dir, $name) {
+    $safe = fm_clean_filename($name);
+    if ($safe === '') $safe = 'item_' . time();
+    $dest = $dir . DIRECTORY_SEPARATOR . $safe;
+    if (!file_exists($dest)) return $dest;
+    $info = pathinfo($safe);
+    $base = fm_get($info, 'filename', $safe);
+    $ext  = fm_get($info, 'extension', '');
+    $sfx  = ($ext !== '') ? ('.' . $ext) : '';
+    $i = 1;
+    while (file_exists($dir . DIRECTORY_SEPARATOR . $base . '_copy' . $i . $sfx) && $i < 9999) {
+        $i++;
+    }
+    return $dir . DIRECTORY_SEPARATOR . $base . '_copy' . $i . $sfx;
+}
+
+function fm_mime($path) {
+    $ext = strtolower(fm_str(pathinfo($path, PATHINFO_EXTENSION), ''));
+    $map = array(
+        'jpg'=>'image/jpeg','jpeg'=>'image/jpeg','png'=>'image/png','gif'=>'image/gif',
+        'webp'=>'image/webp','bmp'=>'image/bmp','ico'=>'image/x-icon','svg'=>'image/svg+xml',
+        'mp3'=>'audio/mpeg','wav'=>'audio/wav','ogg'=>'audio/ogg','m4a'=>'audio/mp4',
+        'mp4'=>'video/mp4','webm'=>'video/webm','ogv'=>'video/ogg','pdf'=>'application/pdf',
+        'txt'=>'text/plain','json'=>'application/json','css'=>'text/css','js'=>'application/javascript',
+        'html'=>'text/html','htm'=>'text/html','xml'=>'application/xml','zip'=>'application/zip'
+    );
+    if (isset($map[$ext])) return $map[$ext];
+    if (fm_fn('finfo_open') && fm_fn('finfo_file')) {
+        $f = @finfo_open(FILEINFO_MIME_TYPE);
+        if ($f) {
+            $m = @finfo_file($f, $path);
+            if (fm_fn('finfo_close')) @finfo_close($f);
+            if ($m !== false && $m !== '') return $m;
+        }
+    }
+    return 'application/octet-stream';
+}
+
+function fm_icon($ext, $is_dir) {
+    if ($is_dir) return array('folder', 'ic-folder');
+    $imgs = array('jpg','jpeg','png','gif','webp','svg','bmp','ico');
+    $code = array('php','html','htm','css','js','ts','json','xml','py','sh','bat','cmd','sql','yml','yaml','ini','conf','htaccess','md');
+    $arch = array('zip','tar','gz','tgz','bz2','rar','7z');
+    $aud  = array('mp3','wav','ogg','m4a','flac');
+    $vid  = array('mp4','webm','ogv','mov','mkv','avi');
+    if (in_array($ext, $imgs)) return array('image', 'ic-img');
+    if (in_array($ext, $arch)) return array('folder_zip', 'ic-zip');
+    if (in_array($ext, $aud))  return array('audiotrack', 'ic-media');
+    if (in_array($ext, $vid))  return array('movie', 'ic-media');
+    if ($ext === 'pdf')        return array('picture_as_pdf', 'ic-pdf');
+    if (in_array($ext, $code)) return array('code', 'ic-code');
+    return array('description', 'ic-file');
+}
+
+// ---------- Optimized Remote File Fetcher ----------
+function fm_is_private_host($host) {
+    $h = trim($host, '[]');
+    if ($h === '' || strtolower($h) === 'localhost') return true;
+    $ip = $h;
+    if (!fm_fn('filter_var')) return false;
+    if (filter_var($h, FILTER_VALIDATE_IP) === false && fm_fn('gethostbyname')) {
+        $resolved = @gethostbyname($h);
+        if ($resolved !== $h) $ip = $resolved;
+    }
+    if (filter_var($ip, FILTER_VALIDATE_IP) === false) return false;
+    $flags = 0;
+    if (defined('FILTER_FLAG_NO_PRIV_RANGE')) $flags |= FILTER_FLAG_NO_PRIV_RANGE;
+    if (defined('FILTER_FLAG_NO_RES_RANGE'))  $flags |= FILTER_FLAG_NO_RES_RANGE;
+    return ($flags !== 0 && filter_var($ip, FILTER_VALIDATE_IP, $flags) === false);
+}
+
+function fm_fetch_remote($url, $dest_dir, $custom_name, $verify_ssl) {
+    global $FM_CONFIG;
+    $url = trim(fm_str($url, ''));
+    if (!preg_match('/^https?:\/\//i', $url)) {
+        return array(false, 'Only HTTP/HTTPS URLs are supported.');
+    }
+    $parts = fm_fn('parse_url') ? @parse_url($url) : false;
+    if (!is_array($parts) || empty($parts['host'])) {
+        return array(false, 'Invalid URL.');
+    }
+    if (!empty($FM_CONFIG['block_private_ips']) && fm_is_private_host($parts['host'])) {
+        return array(false, 'Blocked private/loopback host by security config.');
+    }
+    $max_bytes = (float)$FM_CONFIG['remote_max_bytes'];
+    if (fm_fn('disk_free_space')) {
+        $free = @disk_free_space($dest_dir);
+        if ($free !== false && $free < 1048576) {
+            return array(false, 'Insufficient free disk space (less than 1 MB).');
+        }
+    }
+
+    $tmp = $dest_dir . DIRECTORY_SEPARATOR . '.fm_tmp_' . fm_random_token(6);
+    $header_name = '';
+    $written = 0;
+    $hit_limit = false;
+    $err_msg = '';
+
+    if (fm_fn('curl_init') && fm_fn('curl_exec')) {
+        $fp = @fopen($tmp, 'wb');
+        if (!$fp) return array(false, 'Cannot write temp file (check folder permissions).');
+        $ch = @curl_init($url);
+        if (!$ch) { @fclose($fp); @unlink($tmp); return array(false, 'cURL init failed.'); }
+
+        $open_basedir = fm_fn('ini_get') ? (string)@ini_get('open_basedir') : '';
+        $safe_mode    = (version_compare(PHP_VERSION, '5.4.0', '<') && fm_fn('ini_get')) ? (bool)@ini_get('safe_mode') : false;
+
+        @curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 12);
+        @curl_setopt($ch, CURLOPT_TIMEOUT, 60);
+        @curl_setopt($ch, CURLOPT_USERAGENT, 'PHP-FileManagerPro/2.0');
+        @curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, (bool)$verify_ssl);
+        @curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, $verify_ssl ? 2 : 0);
+        if ($open_basedir === '' && !$safe_mode) {
+            @curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+            @curl_setopt($ch, CURLOPT_MAXREDIRS, 5);
+        }
+        // Extract Content-Disposition filename when present
+        $GLOBALS['FM_CD_NAME'] = '';
+        if (defined('CURLOPT_HEADERFUNCTION')) {
+            @curl_setopt($ch, CURLOPT_HEADERFUNCTION, 'fm_curl_hdr_cb');
+        }
+        // Stream to disk while enforcing size cap
+        $GLOBALS['FM_DL_FP']    = $fp;
+        $GLOBALS['FM_DL_BYTES'] = 0;
+        $GLOBALS['FM_DL_MAX']   = $max_bytes;
+        $GLOBALS['FM_DL_LIMIT'] = false;
+        @curl_setopt($ch, CURLOPT_WRITEFUNCTION, 'fm_curl_write_cb');
+
+        $ok = @curl_exec($ch);
+        $code = fm_fn('curl_getinfo') ? (int)@curl_getinfo($ch, CURLINFO_HTTP_CODE) : 0;
+        $cerr = fm_fn('curl_error') ? (string)@curl_error($ch) : '';
+        if (fm_fn('curl_close')) @curl_close($ch);
+        @fclose($fp);
+
+        $header_name = $GLOBALS['FM_CD_NAME'];
+        $written     = $GLOBALS['FM_DL_BYTES'];
+        $hit_limit   = $GLOBALS['FM_DL_LIMIT'];
+
+        if ($hit_limit) $err_msg = 'Remote file exceeded max size (' . fm_fmt_bytes($max_bytes) . ').';
+        elseif (!$ok)   $err_msg = 'cURL error: ' . ($cerr !== '' ? $cerr : 'transfer failed');
+        elseif ($code < 200 || $code >= 400) $err_msg = 'HTTP error ' . $code;
+    } elseif (fm_fn('ini_get') && @ini_get('allow_url_fopen')) {
+        $ctx_opts = array(
+            'http' => array('method' => 'GET', 'timeout' => 30, 'follow_location' => 1, 'max_redirects' => 5, 'user_agent' => 'PHP-FileManagerPro/2.0'),
+            'ssl'  => array('verify_peer' => (bool)$verify_ssl, 'verify_peer_name' => (bool)$verify_ssl)
+        );
+        $ctx = fm_fn('stream_context_create') ? @stream_context_create($ctx_opts) : null;
+        $in = $ctx ? @fopen($url, 'rb', false, $ctx) : @fopen($url, 'rb');
+        if (!$in) return array(false, 'Failed to open remote stream.');
+        $out = @fopen($tmp, 'wb');
+        if (!$out) { @fclose($in); return array(false, 'Cannot write temp file.'); }
+        while (!@feof($in)) {
+            $chunk = @fread($in, 65536);
+            if ($chunk === false) { $err_msg = 'Stream read failed.'; break; }
+            if ($chunk === '') break;
+            $written += strlen($chunk);
+            if ($written > $max_bytes) { $hit_limit = true; $err_msg = 'Exceeded max size (' . fm_fmt_bytes($max_bytes) . ').'; break; }
+            @fwrite($out, $chunk);
+        }
+        @fclose($in);
+        @fclose($out);
+    } else {
+        return array(false, 'Neither cURL nor allow_url_fopen is available on this server.');
+    }
+
+    if ($err_msg !== '') {
+        @unlink($tmp);
+        return array(false, $err_msg);
+    }
+
+    $chosen = fm_clean_filename($custom_name);
+    if ($chosen === '' && $header_name !== '') $chosen = fm_clean_filename($header_name);
+    if ($chosen === '') $chosen = fm_clean_filename(rawurldecode(fm_get($parts, 'path', '')));
+    if ($chosen === '') $chosen = 'download_' . date('Ymd_His');
+
+    $dest = fm_unique_dest($dest_dir, $chosen);
+    if (!@rename($tmp, $dest)) {
+        @unlink($tmp);
+        return array(false, 'Could not move downloaded file into destination.');
+    }
+    return array(true, 'Downloaded ' . fm_basename($dest) . ' (' . fm_fmt_bytes($written) . ').');
+}
+
+function fm_curl_hdr_cb($ch, $header) {
+    if (preg_match('/^content-disposition:\s*.*filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?/i', $header, $m)) {
+        $GLOBALS['FM_CD_NAME'] = rawurldecode(trim($m[1]));
+    }
+    return strlen($header);
+}
+
+function fm_curl_write_cb($ch, $chunk) {
+    $len = strlen($chunk);
+    if ($GLOBALS['FM_DL_BYTES'] + $len > $GLOBALS['FM_DL_MAX']) {
+        $GLOBALS['FM_DL_LIMIT'] = true;
+        return 0; // aborts cURL cleanly
+    }
+    $w = @fwrite($GLOBALS['FM_DL_FP'], $chunk);
+    if ($w === false) return 0;
+    $GLOBALS['FM_DL_BYTES'] += $w;
+    return $w;
+}
+
+function fm_recursive_search($base, $query, $root_ref, $restrict, &$out, $limit = 150) {
+    if (count($out) >= $limit || !fm_fn('scandir')) return;
+    $list = @scandir($base);
+    if (!is_array($list)) return;
+    foreach ($list as $item) {
+        if ($item === '.' || $item === '..') continue;
+        $full = rtrim($base, "/\\") . DIRECTORY_SEPARATOR . $item;
+        $is_l = @is_link($full);
+        $is_d = !$is_l && @is_dir($full);
+        if (stripos($item, $query) !== false) {
+            $rel = $restrict
+                ? trim(str_replace('\\', '/', substr($full, strlen($root_ref))), '/')
+                : str_replace('\\', '/', $full);
+            $out[] = array(
+                'name' => $item, 'full' => $full, 'rel' => $rel, 'is_dir' => $is_d,
+                'size' => $is_d ? 0 : (float)@filesize($full),
+                'mtime' => (int)@filemtime($full), 'perms' => fm_perms_oct($full),
+                'ext' => $is_d ? '' : strtolower(fm_str(pathinfo($item, PATHINFO_EXTENSION), ''))
+            );
+            if (count($out) >= $limit) return;
+        }
+        if ($is_d && @is_readable($full)) {
+            fm_recursive_search($full, $query, $root_ref, $restrict, $out, $limit);
+        }
+    }
+}
+
+// ---------- Authentication ----------
+$self_url = fm_str(fm_get($_SERVER, 'SCRIPT_NAME', fm_get($_SERVER, 'PHP_SELF', '')), '');
+$login_error = '';
+
+if (fm_get($_GET, 'action') === 'logout') {
+    $_SESSION = array();
+    if (fm_fn('session_destroy')) @session_destroy();
+    header('Location: ' . $self_url);
+    exit;
+}
+
+if (fm_get($_SERVER, 'REQUEST_METHOD') === 'POST' && isset($_POST['fm_login_pass'])) {
+    if (fm_verify_password(fm_get($_POST, 'fm_login_pass', ''), $FM_CONFIG['password'])) {
+        if (fm_fn('session_regenerate_id')) @session_regenerate_id(true);
+        $_SESSION['fm_auth'] = true;
+        $_SESSION['fm_csrf'] = fm_random_token(16);
+        header('Location: ' . $self_url);
+        exit;
+    }
+    $login_error = 'Incorrect password.';
+}
+
+if (empty($_SESSION['fm_auth'])) {
+?><!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign In — File Manager Pro</title>
+<link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
+<style>
+*{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1120;color:#f1f5f9;padding:1rem}
+.lcard{background:#151f33;border:1px solid #293548;border-radius:14px;padding:2.2rem;width:100%;max-width:380px;box-shadow:0 24px 48px rgba(0,0,0,.45)}
+.lhead{text-align:center;margin-bottom:1.5rem}
+.lhead .material-icons{font-size:48px;color:#38bdf8}
+.lhead h1{margin:.4rem 0 .2rem;font-size:1.35rem}
+.lhead p{margin:0;color:#94a3b8;font-size:.82rem}
+.lerr{background:rgba(239,68,68,.15);border:1px solid rgba(239,68,68,.35);color:#fca5a5;padding:.65rem;border-radius:8px;font-size:.85rem;margin-bottom:1rem;text-align:center}
+input[type=password]{width:100%;padding:.75rem 1rem;border-radius:8px;border:1px solid #334155;background:#0b1120;color:#fff;font-size:.95rem;margin-bottom:1rem;outline:none}
+input[type=password]:focus{border-color:#38bdf8}
+button{width:100%;padding:.75rem;border:none;border-radius:8px;background:#0284c7;color:#fff;font-size:.95rem;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:.4rem}
+button:hover{background:#0369a1}
+</style>
+</head>
+<body>
+<div class="lcard">
+  <div class="lhead">
+    <span class="material-icons">folder_shared</span>
+    <h1>File Manager Pro</h1>
+    <p>PHP <?php echo fm_esc(PHP_VERSION); ?> &middot; <?php echo fm_esc(FM_IS_WIN ? 'Windows' : 'Unix'); ?></p>
+  </div>
+  <?php if ($login_error !== ''): ?><div class="lerr"><?php echo fm_esc($login_error); ?></div><?php endif; ?>
+  <form method="post">
+    <input type="password" name="fm_login_pass" placeholder="Enter password" required autofocus>
+    <button type="submit"><span class="material-icons">login</span> Sign In</button>
+  </form>
+</div>
+</body>
+</html>
+<?php
+    exit;
+}
+
+// ---------- Directory Resolution (Jail-Off Aware + Windows Safe) ----------
+$root_raw = fm_str($FM_CONFIG['root_dir'], dirname(__FILE__));
+$root_rp  = fm_fn('realpath') ? @realpath($root_raw) : $root_raw;
+$root_dir = ($root_rp !== false && @is_dir($root_rp)) ? $root_rp : dirname(__FILE__);
+$restrict = !empty($FM_CONFIG['restrict_to_root']);
+
+function fm_resolve_dir($target, $root_dir, $restrict) {
+    $t = str_replace("\0", '', fm_str($target, ''));
+    if ($restrict) {
+        $t = trim(str_replace(array('..\\', '../', '..'), '', $t), "/\\");
+        $cand = ($t === '') ? $root_dir : ($root_dir . DIRECTORY_SEPARATOR . $t);
+        $full = fm_fn('realpath') ? @realpath($cand) : $cand;
+        if ($full === false || !@is_dir($full)) return false;
+        if (!fm_is_inside($full, $root_dir)) return false;
+        return $full;
+    }
+    if ($t === '') return $root_dir;
+    // Allow Windows drive letters like "D:" -> "D:\"
+    if (FM_IS_WIN && preg_match('/^[a-zA-Z]:$/', $t)) $t .= '\\';
+    $full = fm_fn('realpath') ? @realpath($t) : $t;
+    return ($full !== false && @is_dir($full)) ? $full : false;
+}
+
+$req_p = isset($_GET['go']) ? fm_get($_GET, 'go', '') : fm_get($_GET, 'p', '');
+$current_dir = fm_resolve_dir($req_p, $root_dir, $restrict);
+if ($current_dir === false) $current_dir = $root_dir;
+
+$rel_path = $restrict
+    ? trim(str_replace('\\', '/', substr($current_dir, strlen($root_dir))), '/')
+    : str_replace('\\', '/', $current_dir);
+
+$can_go_up  = false;
+$parent_rel = '';
+if ($restrict) {
+    if (!fm_is_same_path($current_dir, $root_dir)) {
+        $can_go_up = true;
+        $p_up = dirname($rel_path);
+        $parent_rel = ($p_up === '.' || $p_up === '/' || $p_up === '\\') ? '' : str_replace('\\', '/', $p_up);
+    }
+} else {
+    $p_up = fm_parent_dir($current_dir);
+    if ($p_up !== '' && !fm_is_same_path($p_up, $current_dir)) {
+        $can_go_up = true;
+        $parent_rel = str_replace('\\', '/', $p_up);
+    }
+}
+
+$win_drives = (!$restrict && FM_IS_WIN) ? fm_win_drives() : array();
+
+$sort_raw  = fm_str(fm_get($_GET, 'sort', 'name'), 'name');
+$sort      = in_array($sort_raw, array('name', 'size', 'mtime', 'perms')) ? $sort_raw : 'name';
+$order     = (fm_get($_GET, 'dir', 'asc') === 'desc') ? 'desc' : 'asc';
+$view_mode = (fm_get($_GET, 'view', 'list') === 'grid') ? 'grid' : 'list';
+$search_q  = trim(fm_str(fm_get($_GET, 'search', ''), ''));
+
+function fm_url($path = '', $extra = '') {
+    global $self_url, $sort, $order, $view_mode;
+    $q = 'p=' . rawurlencode(str_replace('\\', '/', fm_str($path, '')));
+    if ($sort !== 'name')      $q .= '&sort=' . rawurlencode($sort);
+    if ($order !== 'asc')      $q .= '&dir=' . rawurlencode($order);
+    if ($view_mode !== 'list') $q .= '&view=' . rawurlencode($view_mode);
+    if ($extra !== '')         $q .= '&' . $extra;
+    return $self_url . '?' . $q;
+}
+
+function fm_act_url($extra) {
+    global $rel_path, $csrf_token;
+    return fm_url($rel_path, $extra . '&tok=' . rawurlencode($csrf_token));
+}
+
+function fm_sort_url($col) {
+    global $self_url, $rel_path, $sort, $order, $view_mode;
+    $next = ($sort === $col && $order === 'asc') ? 'desc' : 'asc';
+    return $self_url . '?p=' . rawurlencode($rel_path) . '&sort=' . $col . '&dir=' . $next . '&view=' . $view_mode;
+}
+
+$message  = fm_str(fm_get($_SESSION, 'fm_msg', ''), '');
+$msg_type = fm_str(fm_get($_SESSION, 'fm_msg_type', 'ok'), 'ok');
+unset($_SESSION['fm_msg'], $_SESSION['fm_msg_type']);
+
+function fm_flash($msg, $type = 'ok', $target = null) {
+    global $rel_path;
+    $_SESSION['fm_msg'] = fm_str($msg, '');
+    $_SESSION['fm_msg_type'] = $type;
+    header('Location: ' . fm_url($target === null ? $rel_path : $target));
+    exit;
+}
+
+// Active session clipboard
+if (!isset($_SESSION['fm_clip']) || !is_array($_SESSION['fm_clip'])) {
+    $_SESSION['fm_clip'] = array('op' => '', 'dir' => '', 'items' => array());
+}
+$clip = $_SESSION['fm_clip'];
+
+// ---------- GET Endpoints ----------
+if (isset($_GET['dl'])) {
+    $name = fm_clean_filename(fm_get($_GET, 'dl', ''));
+    $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $name;
+    if ($name !== '' && @is_file($full) && @is_readable($full)) {
+        if (fm_fn('ob_get_level')) { while (@ob_get_level() > 0) @ob_end_clean(); }
+        header('Content-Description: File Transfer');
+        header('Content-Type: application/octet-stream');
+        header('Content-Disposition: attachment; filename="' . str_replace(array('"', "\r", "\n"), '', $name) . '"');
+        $fs = @filesize($full);
+        if ($fs !== false) header('Content-Length: ' . $fs);
+        header('Cache-Control: must-revalidate');
+        @readfile($full);
+        exit;
+    }
+    if ($name !== '' && @is_dir($full) && class_exists('ZipArchive') && fm_fn('tempnam')) {
+        $tmp_base = fm_fn('sys_get_temp_dir') ? @sys_get_temp_dir() : dirname($full);
+        $tmp = @tempnam($tmp_base, 'fmz_');
+        if ($tmp !== false && fm_zip_items(array($full), $tmp)) {
+            if (fm_fn('ob_get_level')) { while (@ob_get_level() > 0) @ob_end_clean(); }
+            header('Content-Type: application/zip');
+            header('Content-Disposition: attachment; filename="' . str_replace(array('"', "\r", "\n"), '', $name) . '.zip"');
+            $fs = @filesize($tmp);
+            if ($fs !== false) header('Content-Length: ' . $fs);
+            @readfile($tmp);
+            @unlink($tmp);
+            exit;
+        }
+        if ($tmp !== false) @unlink($tmp);
+    }
+    fm_flash('Unable to download item.', 'err');
+}
+
+if (isset($_GET['raw'])) {
+    $name = fm_clean_filename(fm_get($_GET, 'raw', ''));
+    $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $name;
+    if ($name !== '' && @is_file($full) && @is_readable($full)) {
+        if (fm_fn('ob_get_level')) { while (@ob_get_level() > 0) @ob_end_clean(); }
+        header('Content-Type: ' . fm_mime($full));
+        $fs = @filesize($full);
+        if ($fs !== false) header('Content-Length: ' . $fs);
+        header('Content-Disposition: inline; filename="' . str_replace(array('"', "\r", "\n"), '', $name) . '"');
+        @readfile($full);
+        exit;
+    }
+    header('HTTP/1.1 404 Not Found');
+    exit;
+}
+
+if (isset($_GET['info'])) {
+    $name = fm_clean_filename(fm_get($_GET, 'info', ''));
+    $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $name;
+    if ($name === '' || (!file_exists($full) && !@is_link($full))) {
+        fm_json_out(array('error' => 'Not found'));
+    }
+    $is_l = @is_link($full);
+    $is_f = !$is_l && @is_file($full);
+    $sz   = $is_f ? (float)@filesize($full) : 0;
+    $hash_ok = $is_f && $sz <= 52428800;
+    $owner = fm_fn('fileowner') ? @fileowner($full) : false;
+    $group = fm_fn('filegroup') ? @filegroup($full) : false;
+    $owner_s = ($owner === false) ? '—' : (string)$owner;
+    $group_s = ($group === false) ? '—' : (string)$group;
+    if ($owner !== false && fm_fn('posix_getpwuid')) {
+        $pw = @posix_getpwuid($owner);
+        if (is_array($pw) && isset($pw['name'])) $owner_s .= ' (' . $pw['name'] . ')';
+    }
+    if ($group !== false && fm_fn('posix_getgrgid')) {
+        $gr = @posix_getgrgid($group);
+        if (is_array($gr) && isset($gr['name'])) $group_s .= ' (' . $gr['name'] . ')';
+    }
+    $mt = @filemtime($full);
+    $at = @fileatime($full);
+    $type_s = $is_l ? ('Symlink -> ' . (fm_fn('readlink') ? fm_str(@readlink($full), '?') : '?')) : (@is_dir($full) ? 'Directory' : 'File');
+    fm_json_out(array(
+        'name'   => $name,
+        'path'   => $full,
+        'type'   => $type_s,
+        'size'   => $is_f ? (fm_fmt_bytes($sz) . ' (' . number_format($sz) . ' bytes)') : $type_s,
+        'mime'   => $is_f ? fm_mime($full) : 'inode/directory',
+        'perms'  => fm_perms_oct($full) . '  (' . fm_perms_sym($full) . ')',
+        'owner'  => $owner_s,
+        'group'  => $group_s,
+        'mtime'  => ($mt !== false) ? @date('Y-m-d H:i:s', $mt) : '—',
+        'atime'  => ($at !== false) ? @date('Y-m-d H:i:s', $at) : '—',
+        'md5'    => ($hash_ok && fm_fn('md5_file')) ? fm_str(@md5_file($full), '—') : '—',
+        'sha1'   => ($hash_ok && fm_fn('sha1_file')) ? fm_str(@sha1_file($full), '—') : '—',
+        'sha256' => ($hash_ok && fm_fn('hash_file')) ? fm_str(@hash_file('sha256', $full), '—') : '—',
+        'rw'     => (@is_readable($full) ? 'Readable' : 'No Read') . ' / ' . (@is_writable($full) ? 'Writable' : 'Read-only')
+    ));
+}
+
+if (isset($_GET['del']) && fm_check_csrf(fm_get($_GET, 'tok', ''))) {
+    $name = fm_clean_filename(fm_get($_GET, 'del', ''));
+    $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $name;
+    if ($name === '' || fm_is_self_protected($full)) {
+        fm_flash('Protected file cannot be deleted.', 'err');
+    }
+    if (($restrict && fm_is_same_path($full, $root_dir)) || fm_is_fs_root($full)) {
+        fm_flash('Root directory cannot be deleted.', 'err');
+    }
+    if ((file_exists($full) || @is_link($full)) && fm_rrmdir($full)) {
+        fm_flash('Deleted: ' . $name);
+    }
+    fm_flash('Failed to delete: ' . $name, 'err');
+}
+
+if (isset($_GET['dup']) && fm_check_csrf(fm_get($_GET, 'tok', ''))) {
+    $name = fm_clean_filename(fm_get($_GET, 'dup', ''));
+    $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $name;
+    if ($name !== '' && file_exists($full)) {
+        $dest = fm_unique_dest($current_dir, $name);
+        if (fm_rcopy($full, $dest)) fm_flash('Duplicated as: ' . fm_basename($dest));
+    }
+    fm_flash('Failed to duplicate: ' . $name, 'err');
+}
+
+if (isset($_GET['zip']) && fm_check_csrf(fm_get($_GET, 'tok', ''))) {
+    if (!class_exists('ZipArchive')) fm_flash('ZipArchive extension not enabled.', 'err');
+    $name = fm_clean_filename(fm_get($_GET, 'zip', ''));
+    $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $name;
+    $dest = fm_unique_dest($current_dir, $name . '.zip');
+    if ($name !== '' && file_exists($full) && fm_zip_items(array($full), $dest)) {
+        fm_flash('Created archive: ' . fm_basename($dest));
+    }
+    fm_flash('Failed to create ZIP archive.', 'err');
+}
+
+if (isset($_GET['unzip']) && fm_check_csrf(fm_get($_GET, 'tok', ''))) {
+    if (!class_exists('ZipArchive')) fm_flash('ZipArchive extension not enabled.', 'err');
+    $name = fm_clean_filename(fm_get($_GET, 'unzip', ''));
+    $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $name;
+    if ($name !== '' && @is_file($full)) {
+        $zip = new ZipArchive();
+        if ($zip->open($full) === true) {
+            $zip->extractTo($current_dir);
+            $zip->close();
+            fm_flash('Extracted: ' . $name);
+        }
+    }
+    fm_flash('Failed to extract ZIP archive.', 'err');
+}
+
+// ---------- POST Actions ----------
+if (fm_get($_SERVER, 'REQUEST_METHOD') === 'POST' && isset($_POST['action'])) {
+    $is_ajax = (fm_get($_POST, 'ajax', '') === '1');
+    if (!fm_check_csrf(fm_get($_POST, 'tok', ''))) {
+        if ($is_ajax) fm_json_out(array('ok' => false, 'msg' => 'Invalid CSRF token. Reload page.'));
+        fm_flash('Invalid security token. Please try again.', 'err');
+    }
+    $act = fm_str(fm_get($_POST, 'action', ''), '');
+
+    // Upload (handles both single and multi-file $_FILES shape)
+    if ($act === 'upload' && isset($_FILES['files']) && is_array($_FILES['files'])) {
+        $f = $_FILES['files'];
+        $names = is_array($f['name']) ? $f['name'] : array($f['name']);
+        $tmps  = is_array($f['tmp_name']) ? $f['tmp_name'] : array($f['tmp_name']);
+        $errs  = is_array($f['error']) ? $f['error'] : array($f['error']);
+        $ok = 0; $fail = 0;
+        for ($i = 0, $n = count($names); $i < $n; $i++) {
+            $err_code = isset($errs[$i]) ? (int)$errs[$i] : UPLOAD_ERR_NO_FILE;
+            $nm = fm_clean_filename(isset($names[$i]) ? $names[$i] : '');
+            $tmp = isset($tmps[$i]) ? fm_str($tmps[$i], '') : '';
+            if ($err_code === UPLOAD_ERR_OK && $nm !== '' && $tmp !== '') {
+                $dst = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $nm;
+                if (fm_is_self_protected($dst)) { $fail++; continue; }
+                if (fm_fn('move_uploaded_file') && @move_uploaded_file($tmp, $dst)) $ok++;
+                else $fail++;
+            } else {
+                $fail++;
+            }
+        }
+        $msg = "Uploaded $ok file(s)" . ($fail > 0 ? ", $fail failed." : '.');
+        fm_flash($msg, ($fail > 0 && $ok === 0) ? 'err' : 'ok');
+    }
+
+    // Remote URL Upload (optimized streaming)
+    if ($act === 'remote_upload') {
+        $ssl = !empty($_POST['verify_ssl']);
+        $res = fm_fetch_remote(fm_get($_POST, 'url', ''), $current_dir, fm_get($_POST, 'filename', ''), $ssl);
+        fm_flash($res[1], $res[0] ? 'ok' : 'err');
+    }
+
+    if ($act === 'mkdir') {
+        $nm = fm_clean_filename(fm_get($_POST, 'name', ''));
+        $dst = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $nm;
+        if ($nm !== '' && !file_exists($dst) && fm_fn('mkdir') && @mkdir($dst, 0755)) {
+            fm_flash('Folder created: ' . $nm);
+        }
+        fm_flash('Could not create folder (invalid name or already exists).', 'err');
+    }
+
+    if ($act === 'mkfile') {
+        $nm = fm_clean_filename(fm_get($_POST, 'name', ''));
+        $dst = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $nm;
+        if ($nm !== '' && !file_exists($dst) && @file_put_contents($dst, '') !== false) {
+            fm_flash('File created: ' . $nm);
+        }
+        fm_flash('Could not create file.', 'err');
+    }
+
+    if ($act === 'rename') {
+        $old = fm_clean_filename(fm_get($_POST, 'old_name', ''));
+        $new = fm_clean_filename(fm_get($_POST, 'new_name', ''));
+        $src = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $old;
+        $dst = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $new;
+        if ($old === '' || $new === '' || fm_is_self_protected($src)) {
+            fm_flash('Invalid or protected item.', 'err');
+        }
+        if ((file_exists($src) || @is_link($src)) && !file_exists($dst) && @rename($src, $dst)) {
+            fm_flash("Renamed '$old' to '$new'.");
+        }
+        fm_flash('Rename failed (target may already exist).', 'err');
+    }
+
+    if ($act === 'chmod') {
+        $nm  = fm_clean_filename(fm_get($_POST, 'item', ''));
+        $mod = trim(fm_str(fm_get($_POST, 'mode', ''), ''));
+        $rec = !empty($_POST['recursive']);
+        $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $nm;
+        if ($nm !== '' && preg_match('/^[0-7]{3,4}$/', $mod) && file_exists($full)) {
+            $ok = $rec ? fm_rchmod($full, octdec($mod)) : (fm_fn('chmod') && @chmod($full, octdec($mod)));
+            if ($ok) fm_flash("Permissions updated to $mod for $nm.");
+        }
+        fm_flash('Chmod failed (use 3-4 octal digits, e.g. 0755).', 'err');
+    }
+
+    // Save file with encoding, BOM & EOL normalization (supports AJAX Ctrl+S)
+    if ($act === 'save_file') {
+        $nm   = fm_clean_filename(fm_get($_POST, 'item', ''));
+        $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $nm;
+        if ($nm === '' || !@is_file($full)) {
+            if ($is_ajax) fm_json_out(array('ok' => false, 'msg' => 'File not found.'));
+            fm_flash('File not found.', 'err');
+        }
+        if (!@is_writable($full)) {
+            if ($is_ajax) fm_json_out(array('ok' => false, 'msg' => 'File is read-only.'));
+            fm_flash('File is read-only.', 'err');
+        }
+        $content = fm_str(fm_get($_POST, 'content', ''), '');
+        $enc_req = strtoupper(fm_str(fm_get($_POST, 'encoding', 'UTF-8'), 'UTF-8'));
+        $eol_req = strtoupper(fm_str(fm_get($_POST, 'eol', 'LF'), 'LF'));
+        $bom_req = (fm_get($_POST, 'bom', '0') === '1');
+        $mk_bak  = (fm_get($_POST, 'backup', '0') === '1');
+
+        if (!in_array($eol_req, array('LF', 'CRLF', 'CR'))) $eol_req = 'LF';
+        $content = fm_strip_bom($content);
+        $content = fm_norm_eol($content, $eol_req);
+
+        $allowed_enc = array('UTF-8', 'ISO-8859-1', 'WINDOWS-1252', 'UTF-16LE', 'UTF-16BE');
+        if (!in_array($enc_req, $allowed_enc)) $enc_req = 'UTF-8';
+        if ($enc_req !== 'UTF-8') {
+            $content = fm_convert_enc($content, 'UTF-8', $enc_req);
+        }
+        if ($bom_req) {
+            if ($enc_req === 'UTF-8')    $content = "\xEF\xBB\xBF" . $content;
+            if ($enc_req === 'UTF-16LE') $content = "\xFF\xFE" . $content;
+            if ($enc_req === 'UTF-16BE') $content = "\xFE\xFF" . $content;
+        }
+        if ($mk_bak && fm_fn('copy')) {
+            @copy($full, $full . '.bak');
+        }
+        $bytes = @file_put_contents($full, $content);
+        if ($bytes !== false) {
+            $mt = @filemtime($full);
+            $msg = "Saved $nm (" . fm_fmt_bytes($bytes) . ", $enc_req, $eol_req" . ($bom_req ? '+BOM' : '') . ").";
+            if ($is_ajax) {
+                fm_json_out(array(
+                    'ok' => true, 'msg' => $msg,
+                    'size' => fm_fmt_bytes($bytes),
+                    'mtime' => ($mt !== false) ? @date('Y-m-d H:i', $mt) : '—',
+                    'enc' => $enc_req, 'eol' => $eol_req, 'bom' => $bom_req ? 1 : 0
+                ));
+            }
+            fm_flash($msg);
+        }
+        if ($is_ajax) fm_json_out(array('ok' => false, 'msg' => 'Write failed. Check disk space or permissions.'));
+        fm_flash('Save failed (check write permissions).', 'err');
+    }
+
+    // Session Clipboard: set / clear / paste
+    if ($act === 'clip_set') {
+        $op = (fm_get($_POST, 'op', 'copy') === 'cut') ? 'cut' : 'copy';
+        $raw_items = isset($_POST['items']) ? $_POST['items'] : array();
+        if (!is_array($raw_items)) $raw_items = array($raw_items);
+        $valid = array();
+        foreach ($raw_items as $it) {
+            $nm = fm_clean_filename($it);
+            $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $nm;
+            if ($nm !== '' && file_exists($full)) {
+                if ($op === 'cut' && fm_is_self_protected($full)) continue;
+                $valid[] = $nm;
+            }
+        }
+        if (empty($valid)) {
+            if ($is_ajax) fm_json_out(array('ok' => false, 'msg' => 'No valid items selected.'));
+            fm_flash('No valid items selected.', 'err');
+        }
+        $_SESSION['fm_clip'] = array('op' => $op, 'dir' => $current_dir, 'items' => $valid);
+        $msg = (count($valid) . ' item(s) ' . ($op === 'cut' ? 'cut' : 'copied') . ' to clipboard.');
+        if ($is_ajax) fm_json_out(array('ok' => true, 'msg' => $msg, 'op' => $op, 'count' => count($valid)));
+        fm_flash($msg);
+    }
+
+    if ($act === 'clip_clear') {
+        $_SESSION['fm_clip'] = array('op' => '', 'dir' => '', 'items' => array());
+        if ($is_ajax) fm_json_out(array('ok' => true, 'msg' => 'Clipboard cleared.'));
+        fm_flash('Clipboard cleared.');
+    }
+
+    if ($act === 'clip_paste') {
+        $c_op   = fm_str(fm_get($clip, 'op', ''), '');
+        $c_dir  = fm_str(fm_get($clip, 'dir', ''), '');
+        $c_list = is_array(fm_get($clip, 'items', array())) ? $clip['items'] : array();
+        if ($c_op === '' || $c_dir === '' || empty($c_list)) {
+            fm_flash('Clipboard is empty.', 'err');
+        }
+        $cnt = 0; $skip = 0;
+        foreach ($c_list as $it) {
+            $nm  = fm_clean_filename($it);
+            $src = rtrim($c_dir, "/\\") . DIRECTORY_SEPARATOR . $nm;
+            if ($nm === '' || !file_exists($src)) { $skip++; continue; }
+            if (@is_dir($src) && fm_is_inside($current_dir, $src)) { $skip++; continue; }
+            $dst = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $nm;
+            if (fm_is_same_path($src, $dst) || file_exists($dst)) {
+                $dst = fm_unique_dest($current_dir, $nm);
+            }
+            if ($c_op === 'cut') {
+                if (fm_is_self_protected($src)) { $skip++; continue; }
+                if (@rename($src, $dst)) $cnt++;
+                elseif (fm_rcopy($src, $dst) && fm_rrmdir($src)) $cnt++;
+                else $skip++;
+            } else {
+                if (fm_rcopy($src, $dst)) $cnt++; else $skip++;
+            }
+        }
+        if ($c_op === 'cut') {
+            $_SESSION['fm_clip'] = array('op' => '', 'dir' => '', 'items' => array());
+        }
+        $msg = 'Pasted ' . $cnt . ' item(s)' . ($skip > 0 ? " ($skip skipped)." : '.');
+        fm_flash($msg, ($cnt === 0 && $skip > 0) ? 'err' : 'ok');
+    }
+
+    // Direct Move / Copy to typed path
+    if ($act === 'transfer') {
+        $op     = (fm_get($_POST, 'op', 'copy') === 'move') ? 'move' : 'copy';
+        $target = fm_resolve_dir(fm_get($_POST, 'dest', ''), $root_dir, $restrict);
+        $raw_items = isset($_POST['items']) ? $_POST['items'] : array();
+        $items = is_array($raw_items) ? $raw_items : array($raw_items);
+        if ($target === false) fm_flash('Invalid destination directory.', 'err');
+        $cnt = 0;
+        foreach ($items as $it) {
+            $nm = fm_clean_filename($it);
+            $src = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $nm;
+            if ($nm === '' || !file_exists($src)) continue;
+            if (@is_dir($src) && fm_is_inside($target, $src)) continue;
+            $dst = rtrim($target, "/\\") . DIRECTORY_SEPARATOR . $nm;
+            if (fm_is_same_path($src, $dst) || file_exists($dst)) $dst = fm_unique_dest($target, $nm);
+            if ($op === 'move' && !fm_is_self_protected($src) && @rename($src, $dst)) $cnt++;
+            elseif ($op === 'copy' && fm_rcopy($src, $dst)) $cnt++;
+        }
+        fm_flash(ucfirst($op) . " completed for $cnt item(s).");
+    }
+
+    // Bulk actions
+    if ($act === 'bulk') {
+        $bop = fm_str(fm_get($_POST, 'bulk_op', ''), '');
+        $raw_items = isset($_POST['items']) ? $_POST['items'] : array();
+        $items = is_array($raw_items) ? $raw_items : array($raw_items);
+        if (empty($items)) fm_flash('No items selected.', 'err');
+
+        if ($bop === 'delete') {
+            $cnt = 0;
+            foreach ($items as $it) {
+                $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . fm_clean_filename($it);
+                if (fm_is_self_protected($full) || fm_is_fs_root($full) || ($restrict && fm_is_same_path($full, $root_dir))) continue;
+                if ((file_exists($full) || @is_link($full)) && fm_rrmdir($full)) $cnt++;
+            }
+            fm_flash("Deleted $cnt item(s).");
+        }
+        if ($bop === 'zip') {
+            if (!class_exists('ZipArchive')) fm_flash('ZipArchive extension not enabled.', 'err');
+            $zname = fm_clean_filename(fm_get($_POST, 'zip_name', 'archive_' . date('Ymd_His')));
+            if ($zname === '') $zname = 'archive_' . date('Ymd_His');
+            if (strtolower(substr($zname, -4)) !== '.zip') $zname .= '.zip';
+            $paths = array();
+            foreach ($items as $it) {
+                $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . fm_clean_filename($it);
+                if (file_exists($full)) $paths[] = $full;
+            }
+            $dest = fm_unique_dest($current_dir, $zname);
+            if (!empty($paths) && fm_zip_items($paths, $dest)) fm_flash('Created archive: ' . fm_basename($dest));
+            fm_flash('Bulk ZIP failed.', 'err');
+        }
+        if ($bop === 'chmod') {
+            $mod = trim(fm_str(fm_get($_POST, 'bulk_mode', ''), ''));
+            if (!preg_match('/^[0-7]{3,4}$/', $mod)) fm_flash('Invalid octal mode.', 'err');
+            $cnt = 0;
+            foreach ($items as $it) {
+                $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . fm_clean_filename($it);
+                if (file_exists($full) && fm_fn('chmod') && @chmod($full, octdec($mod))) $cnt++;
+            }
+            fm_flash("Chmod $mod applied to $cnt item(s).");
+        }
+    }
+}
+
+// ---------- File Edit Loader (with encoding/BOM/EOL detection) ----------
+$edit_file     = '';
+$edit_content  = '';
+$edit_size     = 0;
+$edit_readonly = false;
+$edit_enc      = 'UTF-8';
+$edit_eol      = 'LF';
+$edit_bom      = 0;
+$edit_ext      = '';
+
+if (isset($_GET['edit'])) {
+    $ef = fm_clean_filename(fm_get($_GET, 'edit', ''));
+    $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $ef;
+    if ($ef !== '' && @is_file($full) && @is_readable($full)) {
+        $fs = @filesize($full);
+        $edit_size = ($fs !== false) ? (float)$fs : 0;
+        if ($edit_size > $FM_CONFIG['max_edit_bytes']) {
+            fm_flash('File exceeds max editor size (' . fm_fmt_bytes($FM_CONFIG['max_edit_bytes']) . '). Download it instead.', 'err');
+        }
+        $raw_data = @file_get_contents($full);
+        if ($raw_data === false) fm_flash('Could not read file.', 'err');
+        $edit_bom = (fm_has_bom($raw_data) !== '') ? 1 : 0;
+        $edit_enc = fm_detect_encoding($raw_data);
+        $stripped = fm_strip_bom($raw_data);
+        $edit_eol = fm_detect_eol($stripped);
+        $utf8     = ($edit_enc === 'UTF-8') ? $stripped : fm_convert_enc($stripped, $edit_enc, 'UTF-8');
+        $edit_content  = fm_norm_eol($utf8, 'LF');
+        $edit_file     = $ef;
+        $edit_ext      = strtolower(fm_str(pathinfo($ef, PATHINFO_EXTENSION), ''));
+        $edit_readonly = !@is_writable($full);
+    }
+}
+
+// ---------- Directory Listing ----------
+$image_exts = array('jpg','jpeg','png','gif','webp','svg','bmp','ico');
+$audio_exts = array('mp3','wav','ogg','m4a','flac');
+$video_exts = array('mp4','webm','ogv');
+$folders = array();
+$files   = array();
+$total_dir_bytes = 0;
+$dir_unreadable  = false;
+
+$raw_list = fm_fn('scandir') ? @scandir($current_dir) : false;
+if (!is_array($raw_list)) {
+    $raw_list = array();
+    $dir_unreadable = true;
+}
+
+foreach ($raw_list as $item) {
+    if ($item === '.' || $item === '..') continue;
+    if (empty($FM_CONFIG['show_hidden']) && strpos($item, '.') === 0) continue;
+    $full = rtrim($current_dir, "/\\") . DIRECTORY_SEPARATOR . $item;
+    $is_l = @is_link($full);
+    $is_d = @is_dir($full);
+    $sz   = (!$is_d && @is_file($full)) ? (float)@filesize($full) : 0;
+    $mt   = @filemtime($full);
+    $ext  = $is_d ? '' : strtolower(fm_str(pathinfo($item, PATHINFO_EXTENSION), ''));
+    $rel_item = $restrict
+        ? ($rel_path !== '' ? ($rel_path . '/' . $item) : $item)
+        : str_replace('\\', '/', $full);
+    $entry = array(
+        'name'      => $item,
+        'full'      => $full,
+        'is_dir'    => $is_d,
+        'is_link'   => $is_l,
+        'is_self'   => fm_is_self_protected($full),
+        'size'      => $sz,
+        'mtime'     => ($mt !== false) ? (int)$mt : 0,
+        'perms'     => fm_perms_oct($full),
+        'sym'       => fm_perms_sym($full),
+        'writable'  => @is_writable($full),
+        'ext'       => $ext,
+        'rel'       => $rel_item,
+        'is_img'    => (!$is_d && in_array($ext, $image_exts)),
+        'is_audio'  => (!$is_d && in_array($ext, $audio_exts)),
+        'is_video'  => (!$is_d && in_array($ext, $video_exts)),
+        'is_pdf'    => (!$is_d && $ext === 'pdf'),
+        'is_zip'    => (!$is_d && $ext === 'zip')
+    );
+    if ($is_d) $folders[] = $entry;
+    else { $files[] = $entry; $total_dir_bytes += $sz; }
+}
+
+function fm_cmp_entries($a, $b) {
+    global $sort, $order;
+    if ($sort === 'size')      $r = ($a['size'] == $b['size']) ? 0 : (($a['size'] < $b['size']) ? -1 : 1);
+    elseif ($sort === 'mtime') $r = $a['mtime'] - $b['mtime'];
+    elseif ($sort === 'perms') $r = strcmp($a['perms'], $b['perms']);
+    else                       $r = strnatcasecmp($a['name'], $b['name']);
+    return ($order === 'desc') ? -$r : $r;
+}
+usort($folders, 'fm_cmp_entries');
+usort($files, 'fm_cmp_entries');
+
+$search_results = array();
+if ($search_q !== '') {
+    fm_recursive_search($current_dir, $search_q, $root_dir, $restrict, $search_results, 150);
+}
+
+// ---------- System Info (function_exists safe) ----------
+$dt = fm_fn('disk_total_space') ? @disk_total_space($current_dir) : false;
+$df = fm_fn('disk_free_space')  ? @disk_free_space($current_dir) : false;
+$dt_f = ($dt !== false) ? (float)$dt : 0;
+$df_f = ($df !== false) ? (float)$df : 0;
+$du_f = ($dt_f > 0 && $df_f >= 0) ? max(0, $dt_f - $df_f) : 0;
+$uname_s = fm_fn('php_uname') ? (php_uname('s') . ' ' . php_uname('r') . ' (' . php_uname('m') . ')') : (defined('PHP_OS') ? PHP_OS : 'Unknown');
+$host_s  = fm_fn('php_uname') ? php_uname('n') : fm_str(fm_get($_SERVER, 'SERVER_NAME', 'Unknown'), 'Unknown');
+$ip_s    = fm_str(fm_get($_SERVER, 'SERVER_ADDR', ''), '');
+if ($ip_s === '' && fm_fn('gethostbyname')) $ip_s = fm_str(@gethostbyname($host_s), '—');
+
+$sys = array(
+    'os'         => $uname_s,
+    'host'       => $host_s,
+    'php'        => PHP_VERSION,
+    'server'     => fm_str(fm_get($_SERVER, 'SERVER_SOFTWARE', 'Unknown'), 'Unknown'),
+    'ip'         => ($ip_s !== '') ? $ip_s : '—',
+    'mem'        => fm_fn('ini_get') ? fm_str(@ini_get('memory_limit'), '—') : '—',
+    'upload_max' => fm_fn('ini_get') ? fm_str(@ini_get('upload_max_filesize'), '—') : '—',
+    'post_max'   => fm_fn('ini_get') ? fm_str(@ini_get('post_max_size'), '—') : '—',
+    'max_exec'   => fm_fn('ini_get') ? (fm_str(@ini_get('max_execution_time'), '—') . 's') : '—',
+    'disk_total' => $dt_f,
+    'disk_free'  => $df_f,
+    'disk_used'  => $du_f,
+    'disk_pct'   => ($dt_f > 0) ? round(($du_f / $dt_f) * 100, 1) : 0,
+    'ext_zip'    => class_exists('ZipArchive'),
+    'ext_curl'   => fm_fn('curl_init'),
+    'ext_mb'     => fm_fn('mb_strlen'),
+    'ext_iconv'  => fm_fn('iconv')
+);
+?><!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title><?php echo fm_esc($rel_path !== '' ? $rel_path : 'Root'); ?> — File Manager Pro</title>
+<link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
+<script>try{var _t=localStorage.getItem('fm_theme');if(_t)document.documentElement.setAttribute('data-theme',_t);}catch(e){}</script>
+<style>
+:root{
+  --bg:#0b1120;--surface:#151f33;--surface2:#1b2841;--hover:#243350;--border:#293548;
+  --text:#f1f5f9;--muted:#94a3b8;--accent:#38bdf8;--accent-dark:#0284c7;
+  --danger:#ef4444;--ok:#22c55e;--warn:#f59e0b;--shadow:0 12px 30px rgba(0,0,0,.35);
+}
+[data-theme="light"]{
+  --bg:#f1f5f9;--surface:#ffffff;--surface2:#f8fafc;--hover:#e2e8f0;--border:#cbd5e1;
+  --text:#0f172a;--muted:#475569;--accent:#0284c7;--accent-dark:#0369a1;
+  --shadow:0 8px 24px rgba(15,23,42,.08);
+}
+*{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-size:14px;min-height:100vh}
+a{color:var(--accent);text-decoration:none}
+.material-icons{font-size:18px;vertical-align:middle;line-height:1}
+code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--surface2);padding:2px 6px;border-radius:5px;font-size:12px}
+
+/* Topbar */
+.topbar{position:sticky;top:0;z-index:40;height:56px;background:var(--surface);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 1rem;gap:.65rem}
+.tb-left,.tb-right{display:flex;align-items:center;gap:.45rem}
+.brand{display:flex;align-items:center;gap:.4rem;font-weight:700;font-size:1rem;color:var(--text);white-space:nowrap}
+.brand .material-icons{color:var(--accent);font-size:24px}
+.search-wrap{display:flex;align-items:center;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:0 .5rem;flex:1;max-width:340px}
+.search-wrap input{border:0;background:transparent;color:var(--text);padding:.42rem .4rem;width:100%;outline:none;font-size:13px}
+.search-wrap .material-icons{color:var(--muted)}
+
+/* Layout */
+.app{display:flex;min-height:calc(100vh - 56px)}
+.sidebar{width:262px;flex-shrink:0;background:var(--surface);border-right:1px solid var(--border);padding:.9rem;display:flex;flex-direction:column;gap:.85rem;overflow-y:auto}
+.sidebar.collapsed{display:none}
+.main{flex:1;min-width:0;padding:1rem 1.2rem 5rem}
+.sb-section{background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:.75rem}
+.sb-title{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 .5rem;display:flex;align-items:center;justify-content:space-between;gap:.3rem}
+.sb-title span{display:flex;align-items:center;gap:.3rem}
+.sb-btn{display:flex;align-items:center;justify-content:space-between;gap:.4rem;width:100%;padding:.42rem .55rem;border:0;background:transparent;color:var(--text);border-radius:7px;cursor:pointer;font-size:12.5px;text-align:left}
+.sb-btn .sbl{display:flex;align-items:center;gap:.45rem;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sb-btn:hover{background:var(--hover)}
+.sb-stat{font-size:12px;color:var(--muted);display:flex;justify-content:space-between;margin-bottom:.3rem;gap:.45rem}
+.sb-stat strong{color:var(--text);font-weight:600;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.meter{height:7px;border-radius:999px;background:var(--bg);overflow:hidden;margin:.4rem 0 .25rem;border:1px solid var(--border)}
+.meter > div{height:100%;background:linear-gradient(90deg,var(--accent),#6366f1)}
+.drive-pills{display:flex;flex-wrap:wrap;gap:.35rem}
+.drive-pill{padding:.25rem .55rem;border-radius:6px;background:var(--bg);border:1px solid var(--border);font-size:12px;font-weight:600;color:var(--text)}
+.drive-pill:hover{border-color:var(--accent);color:var(--accent)}
+
+/* Buttons */
+.btn{display:inline-flex;align-items:center;gap:.35rem;background:var(--surface);color:var(--text);border:1px solid var(--border);padding:.4rem .72rem;border-radius:7px;font-size:12.5px;font-weight:500;cursor:pointer;white-space:nowrap;transition:.15s}
+.btn:hover{background:var(--hover)}
+.btn-primary{background:var(--accent-dark);border-color:var(--accent-dark);color:#fff}
+.btn-primary:hover{filter:brightness(1.1)}
+.btn-danger{color:#f87171;border-color:rgba(239,68,68,.35)}
+.btn-danger:hover{background:#b91c1c;color:#fff;border-color:#b91c1c}
+.btn-icon{padding:.4rem;justify-content:center}
+.btn-sm{padding:.28rem .52rem;font-size:12px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+
+/* Path, Clipboard & Bulk Bars */
+.path-bar{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem;margin-bottom:.75rem}
+.crumbs{flex:1;min-width:210px;display:flex;align-items:center;flex-wrap:wrap;gap:.15rem;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:.38rem .65rem;font-size:13px}
+.crumbs a{color:var(--text);padding:.1rem .28rem;border-radius:4px}
+.crumbs a:hover{background:var(--hover);color:var(--accent)}
+.jump-form{display:flex;gap:.35rem;flex:1;min-width:190px;max-width:340px}
+.jump-form input{flex:1;background:var(--surface);border:1px solid var(--border);border-radius:7px;color:var(--text);padding:.38rem .6rem;font-size:12.5px;outline:none}
+.toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.45rem;margin-bottom:.75rem}
+.tb-group{display:flex;flex-wrap:wrap;gap:.38rem;align-items:center}
+.clip-bar{display:flex;align-items:center;flex-wrap:wrap;gap:.45rem;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.4);padding:.5rem .8rem;border-radius:9px;margin-bottom:.75rem;font-size:12.5px}
+.bulk-bar{display:none;align-items:center;flex-wrap:wrap;gap:.45rem;background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.4);padding:.5rem .8rem;border-radius:9px;margin-bottom:.75rem}
+.bulk-bar.show{display:flex}
+
+/* Alerts */
+.alert{display:flex;align-items:center;gap:.5rem;padding:.65rem .9rem;border-radius:8px;margin-bottom:.75rem;font-size:13px}
+.alert-ok{background:rgba(34,197,94,.14);border:1px solid rgba(34,197,94,.35);color:#4ade80}
+.alert-err{background:rgba(239,68,68,.14);border:1px solid rgba(239,68,68,.35);color:#f87171}
+
+/* Table & Grid */
+.card{background:var(--surface);border:1px solid var(--border);border-radius:11px;overflow:hidden;box-shadow:var(--shadow)}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;text-align:left}
+th,td{padding:.58rem .75rem;border-bottom:1px solid var(--border);white-space:nowrap}
+th{background:var(--surface2);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);user-select:none}
+th a{color:var(--muted);display:inline-flex;align-items:center;gap:2px}
+th a:hover{color:var(--text)}
+tr:last-child td{border-bottom:0}
+tr:hover td{background:var(--hover)}
+.item-cell{display:flex;align-items:center;gap:.45rem;font-weight:500}
+.badge{font-size:10px;padding:1px 5px;border-radius:4px;background:var(--surface2);border:1px solid var(--border);color:var(--muted);font-weight:600}
+.ic-folder{color:#f59e0b}.ic-img{color:#34d399}.ic-zip{color:#a78bfa}
+.ic-code{color:#38bdf8}.ic-pdf{color:#f87171}.ic-media{color:#f472b6}.ic-file{color:var(--muted)}
+.row-acts{display:flex;justify-content:flex-end;gap:1px}
+.rbtn{background:transparent;border:0;color:var(--muted);padding:4px;border-radius:5px;cursor:pointer;display:inline-flex}
+.rbtn:hover{background:var(--bg);color:var(--text)}
+.rbtn.del:hover{background:rgba(239,68,68,.2);color:var(--danger)}
+.grid-view{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:.75rem;padding:1rem}
+.gcard{position:relative;background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:.8rem .65rem;text-align:center;transition:.15s;display:flex;flex-direction:column;gap:.4rem}
+.gcard:hover{border-color:var(--accent);background:var(--hover)}
+.gcard .gchk{position:absolute;top:8px;left:8px}
+.gcard .gicon .material-icons{font-size:44px}
+.gcard .gthumb{width:100%;height:78px;object-fit:cover;border-radius:6px}
+.gcard .gname{font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.gcard .gmeta{font-size:11px;color:var(--muted)}
+.gcard .row-acts{justify-content:center;flex-wrap:wrap}
+
+/* Optimized Editor */
+.ed-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.45rem;padding:.65rem .9rem;background:var(--surface2);border-bottom:1px solid var(--border)}
+.ed-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;padding:.45rem .8rem;background:var(--surface);border-bottom:1px solid var(--border);font-size:12px}
+.ed-toolbar select,.ed-toolbar input[type=number]{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:.24rem .4rem;font-size:12px}
+.ed-find{display:none;flex-wrap:wrap;align-items:center;gap:.35rem;padding:.45rem .8rem;background:#10192b;border-bottom:1px solid var(--border)}
+.ed-find.open{display:flex}
+.ed-find input[type=text]{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:.28rem .5rem;font-size:12px;width:170px}
+.ed-draft{display:none;align-items:center;justify-content:space-between;gap:.5rem;padding:.45rem .9rem;background:rgba(245,158,11,.14);border-bottom:1px solid rgba(245,158,11,.35);font-size:12px;color:#fbbf24}
+.ed-wrap{display:flex;position:relative;background:#0a0f1c;height:62vh;min-height:360px;overflow:hidden}
+.ed-gutter{width:54px;flex-shrink:0;background:#0d1526;color:#64748b;border-right:1px solid #1e293b;padding:12px 8px 12px 4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px;line-height:1.55;text-align:right;overflow:hidden;user-select:none;white-space:pre}
+.ed-gutter.hide{display:none}
+.ed-ta{flex:1;min-width:0;height:100%;background:transparent;color:#e2e8f0;border:0;padding:12px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px;line-height:1.55;outline:none;resize:none;overflow:auto;white-space:pre;tab-size:4}
+.ed-ta.wrap{white-space:pre-wrap;word-wrap:break-word}
+.ed-status{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.5rem;padding:.38rem .85rem;background:var(--surface2);border-top:1px solid var(--border);font-size:11.5px;color:var(--muted)}
+.ed-status strong{color:var(--text)}
+
+/* Dropzone & Modals */
+.dropzone{border:2px dashed var(--accent);border-radius:10px;padding:1.3rem;text-align:center;color:var(--muted);margin-bottom:.75rem;background:rgba(56,189,248,.05);cursor:pointer}
+.dropzone.drag{background:rgba(56,189,248,.16);color:var(--text)}
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.68);display:none;align-items:center;justify-content:center;z-index:100;padding:1rem}
+.modal-bg.open{display:flex}
+.modal{background:var(--surface);border:1px solid var(--border);border-radius:12px;width:100%;max-width:460px;max-height:90vh;overflow:auto;padding:1.2rem;box-shadow:var(--shadow)}
+.modal-lg{max-width:860px}
+.modal-h{display:flex;justify-content:space-between;align-items:center;margin-bottom:.9rem}
+.modal-h h3{margin:0;font-size:1.05rem;display:flex;align-items:center;gap:.4rem}
+.modal label.fld{display:block;font-size:12px;color:var(--muted);margin:.55rem 0 .25rem}
+.modal input[type=text],.modal input[type=url],.modal input[type=file],.modal select{width:100%;padding:.56rem .68rem;border-radius:7px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;outline:none}
+.modal-f{display:flex;justify-content:flex-end;gap:.5rem;margin-top:1rem}
+.perm-grid{display:grid;grid-template-columns:1fr repeat(3,64px);gap:.35rem;text-align:center;align-items:center;background:var(--surface2);padding:.6rem;border-radius:8px;margin:.6rem 0}
+.perm-grid .plbl{text-align:left;font-size:12.5px;font-weight:600}
+.info-tbl{width:100%;border-collapse:collapse}
+.info-tbl td{padding:.38rem .45rem;border-bottom:1px solid var(--border);white-space:normal;word-break:break-all;font-size:12.5px}
+.info-tbl td:first-child{width:110px;color:var(--muted);font-weight:600}
+#previewBody{text-align:center;padding:.4rem 0}
+#previewBody img,#previewBody video{max-width:100%;max-height:68vh;border-radius:8px}
+#previewBody iframe{width:100%;height:70vh;border:0;border-radius:8px;background:#fff}
+
+/* Floating Up/Down & Toast */
+.fab-nav{position:fixed;right:16px;bottom:16px;z-index:35;display:flex;flex-direction:column;gap:.4rem}
+.fab-nav button{width:38px;height:38px;border-radius:50%;border:1px solid var(--border);background:var(--surface);color:var(--text);cursor:pointer;box-shadow:var(--shadow);display:flex;align-items:center;justify-content:center}
+.fab-nav button:hover{background:var(--accent-dark);color:#fff}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#0f172a;color:#fff;padding:.58rem 1rem;border-radius:8px;border:1px solid #334155;z-index:200;display:none;font-size:13px;box-shadow:var(--shadow)}
+
+@media(max-width:860px){
+  .sidebar{position:fixed;left:-275px;top:56px;bottom:0;z-index:50;transition:left .2s}
+  .sidebar.open{left:0;display:flex;box-shadow:var(--shadow)}
+  .search-wrap{display:none}
+}
+</style>
+</head>
+<?php
+$fm_clip_op    = fm_str(fm_get($clip, 'op', ''), '');
+$fm_clip_dir   = fm_str(fm_get($clip, 'dir', ''), '');
+$fm_clip_items = is_array(fm_get($clip, 'items', array())) ? $clip['items'] : array();
+$fm_clip_count = count($fm_clip_items);
+
+$fm_js_data = array(
+    'self'        => $self_url,
+    'path'        => str_replace('\\', '/', $current_dir),
+    'rel'         => $rel_path,
+    'restrict'    => $restrict ? 1 : 0,
+    'isWin'       => FM_IS_WIN ? 1 : 0,
+    'tok'         => $csrf_token,
+    'editFile'    => $edit_file,
+    'editReadonly'=> $edit_readonly ? 1 : 0,
+    'editEnc'     => $edit_enc,
+    'editEol'     => $edit_eol,
+    'editBom'     => $edit_bom ? 1 : 0,
+    'hasZip'      => !empty($sys['ext_zip']) ? 1 : 0,
+    'uploadMax'   => $sys['upload_max'],
+    'postMax'     => $sys['post_max'],
+    'clipOp'      => $fm_clip_op,
+    'clipCount'   => $fm_clip_count,
+    'sort'        => $sort,
+    'order'       => $order,
+    'view'        => $view_mode,
+    'canUp'       => $can_go_up ? 1 : 0,
+    'parentRel'   => $parent_rel
+);
+$fm_js_json = @json_encode($fm_js_data);
+if ($fm_js_json === false) $fm_js_json = '{}';
+$fm_js_json = str_replace('</', '<\/', $fm_js_json);
+
+$fm_alt_view_url = $self_url . '?p=' . rawurlencode($rel_path)
+    . '&sort=' . rawurlencode($sort)
+    . '&dir=' . rawurlencode($order)
+    . '&view=' . ($view_mode === 'grid' ? 'list' : 'grid');
+?>
+<body>
+
+<!-- TOPBAR -->
+<header class="topbar">
+  <div class="tb-left">
+    <button type="button" class="btn btn-icon" id="btnSidebar" title="Toggle Sidebar"><span class="material-icons">menu</span></button>
+    <a href="<?php echo fm_esc(fm_url($restrict ? '' : $root_dir)); ?>" class="brand">
+      <span class="material-icons">folder_open</span>
+      <span>File Manager Pro</span>
+    </a>
+  </div>
+
+  <form method="get" action="<?php echo fm_esc($self_url); ?>" class="search-wrap" title="Recursive filename search inside current folder">
+    <input type="hidden" name="p" value="<?php echo fm_esc($rel_path); ?>">
+    <input type="hidden" name="view" value="<?php echo fm_esc($view_mode); ?>">
+    <span class="material-icons">search</span>
+    <input type="text" name="search" value="<?php echo fm_esc($search_q); ?>" placeholder="Deep search in folder...">
+    <?php if ($search_q !== ''): ?>
+      <a href="<?php echo fm_esc(fm_url($rel_path)); ?>" class="rbtn" title="Clear Search"><span class="material-icons">close</span></a>
+    <?php endif; ?>
+  </form>
+
+  <div class="tb-right">
+    <button type="button" class="btn btn-icon" id="btnTheme" title="Toggle Dark/Light Theme"><span class="material-icons" id="themeIcon">light_mode</span></button>
+    <a href="<?php echo fm_esc($self_url . '?action=logout'); ?>" class="btn btn-danger" title="Sign Out"><span class="material-icons">logout</span><span>Logout</span></a>
+  </div>
+</header>
+
+<div class="app">
+  <!-- SIDEBAR -->
+  <aside class="sidebar" id="sidebar">
+    <?php if (!empty($win_drives)): ?>
+    <div class="sb-section">
+      <div class="sb-title"><span><span class="material-icons" style="font-size:14px;">storage</span> Drives</span></div>
+      <div class="drive-pills">
+        <?php foreach ($win_drives as $drv): ?>
+          <a class="drive-pill" href="<?php echo fm_esc(fm_url(str_replace('\\', '/', $drv))); ?>"><?php echo fm_esc(rtrim($drv, '\\')); ?></a>
+        <?php endforeach; ?>
+      </div>
+    </div>
+    <?php endif; ?>
+
+    <div class="sb-section">
+      <div class="sb-title">
+        <span><span class="material-icons" style="font-size:14px;">bookmark</span> Bookmarks</span>
+        <button type="button" class="rbtn" id="btnAddBm" title="Bookmark current folder"><span class="material-icons" style="font-size:16px;">add</span></button>
+      </div>
+      <div id="bmList"><div style="font-size:12px;color:var(--muted);">No bookmarks yet.</div></div>
+    </div>
+
+    <div class="sb-section">
+      <div class="sb-title">
+        <span><span class="material-icons" style="font-size:14px;">history</span> Recent</span>
+        <button type="button" class="rbtn" id="btnClearRecent" title="Clear history"><span class="material-icons" style="font-size:15px;">clear_all</span></button>
+      </div>
+      <div id="recentList"><div style="font-size:12px;color:var(--muted);">Empty.</div></div>
+    </div>
+
+    <div class="sb-section">
+      <div class="sb-title"><span><span class="material-icons" style="font-size:14px;">pie_chart</span> Storage</span></div>
+      <?php if ($sys['disk_total'] > 0): ?>
+        <div class="meter"><div style="width:<?php echo fm_esc(min(100, max(0, $sys['disk_pct']))); ?>%;"></div></div>
+        <div class="sb-stat"><span>Free</span><strong><?php echo fm_esc(fm_fmt_bytes($sys['disk_free'])); ?></strong></div>
+        <div class="sb-stat"><span>Used</span><strong><?php echo fm_esc(fm_fmt_bytes($sys['disk_used'])); ?> (<?php echo fm_esc($sys['disk_pct']); ?>%)</strong></div>
+        <div class="sb-stat"><span>Total</span><strong><?php echo fm_esc(fm_fmt_bytes($sys['disk_total'])); ?></strong></div>
+      <?php else: ?>
+        <div style="font-size:12px;color:var(--muted);">Disk stats unavailable on this host.</div>
+      <?php endif; ?>
+    </div>
+
+    <div class="sb-section">
+      <div class="sb-title"><span><span class="material-icons" style="font-size:14px;">dns</span> System Info</span></div>
+      <div class="sb-stat"><span>OS</span><strong title="<?php echo fm_esc($sys['os']); ?>"><?php echo fm_esc($sys['os']); ?></strong></div>
+      <div class="sb-stat"><span>Host</span><strong title="<?php echo fm_esc($sys['host']); ?>"><?php echo fm_esc($sys['host']); ?></strong></div>
+      <div class="sb-stat"><span>PHP</span><strong><?php echo fm_esc($sys['php']); ?></strong></div>
+      <div class="sb-stat"><span>Server</span><strong title="<?php echo fm_esc($sys['server']); ?>"><?php echo fm_esc($sys['server']); ?></strong></div>
+      <div class="sb-stat"><span>IP</span><strong><?php echo fm_esc($sys['ip']); ?></strong></div>
+      <div class="sb-stat"><span>Memory</span><strong><?php echo fm_esc($sys['mem']); ?></strong></div>
+      <div class="sb-stat"><span>Upload/Post</span><strong><?php echo fm_esc($sys['upload_max'] . ' / ' . $sys['post_max']); ?></strong></div>
+      <div class="sb-stat"><span>Max Exec</span><strong><?php echo fm_esc($sys['max_exec']); ?></strong></div>
+      <div class="sb-stat"><span>Mode</span><strong><?php echo $restrict ? 'Jailed' : 'Unrestricted'; ?></strong></div>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:.45rem;">
+        <span class="badge" style="color:<?php echo $sys['ext_zip'] ? '#4ade80' : '#f87171'; ?>;">ZIP <?php echo $sys['ext_zip'] ? 'ON' : 'OFF'; ?></span>
+        <span class="badge" style="color:<?php echo $sys['ext_curl'] ? '#4ade80' : '#f87171'; ?>;">cURL <?php echo $sys['ext_curl'] ? 'ON' : 'OFF'; ?></span>
+        <span class="badge" style="color:<?php echo $sys['ext_mb'] ? '#4ade80' : '#f87171'; ?>;">MB <?php echo $sys['ext_mb'] ? 'ON' : 'OFF'; ?></span>
+        <span class="badge" style="color:<?php echo $sys['ext_iconv'] ? '#4ade80' : '#f87171'; ?>;">iconv <?php echo $sys['ext_iconv'] ? 'ON' : 'OFF'; ?></span>
+      </div>
+    </div>
+
+    <button type="button" class="btn btn-sm" id="btnResetPrefs" style="justify-content:center;"><span class="material-icons" style="font-size:15px;">restart_alt</span> Reset Browser Prefs</button>
+  </aside>
+
+  <!-- MAIN CONTENT -->
+  <main class="main">
+    <?php if ($message !== ''): ?>
+      <div class="alert <?php echo ($msg_type === 'err') ? 'alert-err' : 'alert-ok'; ?>">
+        <span class="material-icons"><?php echo ($msg_type === 'err') ? 'error_outline' : 'check_circle'; ?></span>
+        <span><?php echo fm_esc($message); ?></span>
+      </div>
+    <?php endif; ?>
+
+    <!-- PATH & NAVIGATION BAR -->
+    <div class="path-bar">
+      <div style="display:flex;gap:.3rem;">
+        <button type="button" class="btn btn-icon" id="btnHistBack" title="Browser Back"><span class="material-icons">arrow_back</span></button>
+        <button type="button" class="btn btn-icon" id="btnHistFwd" title="Browser Forward"><span class="material-icons">arrow_forward</span></button>
+        <?php if ($can_go_up): ?>
+          <a href="<?php echo fm_esc(fm_url($parent_rel)); ?>" class="btn btn-icon" title="Up One Level (Alt+Up)"><span class="material-icons">arrow_upward</span></a>
+        <?php else: ?>
+          <button type="button" class="btn btn-icon" disabled title="At Root"><span class="material-icons">arrow_upward</span></button>
+        <?php endif; ?>
+        <a href="<?php echo fm_esc(fm_url($restrict ? '' : $root_dir)); ?>" class="btn btn-icon" title="Script Directory / Home"><span class="material-icons">home</span></a>
+        <a href="<?php echo fm_esc(fm_url($rel_path)); ?>" class="btn btn-icon" title="Refresh"><span class="material-icons">refresh</span></a>
+      </div>
+
+      <div class="crumbs" id="breadcrumbs">
+        <?php
+        $crumb_norm = str_replace('\\', '/', $rel_path);
+        if ($restrict) {
+            echo '<a href="' . fm_esc(fm_url('')) . '"><span class="material-icons" style="font-size:15px;">home</span> Root</a>';
+            if ($crumb_norm !== '') {
+                $parts = explode('/', $crumb_norm);
+                $acc = '';
+                foreach ($parts as $part) {
+                    if ($part === '') continue;
+                    $acc = ($acc === '') ? $part : ($acc . '/' . $part);
+                    echo '<span class="material-icons" style="color:var(--muted);font-size:15px;">chevron_right</span>';
+                    echo '<a href="' . fm_esc(fm_url($acc)) . '">' . fm_esc($part) . '</a>';
+                }
+            }
+        } else {
+            if (FM_IS_WIN) {
+                $parts = explode('/', trim($crumb_norm, '/'));
+                $acc = '';
+                foreach ($parts as $idx => $part) {
+                    if ($part === '') continue;
+                    if ($idx === 0 && preg_match('/^[a-zA-Z]:$/', $part)) {
+                        $acc = $part . '/';
+                        echo '<a href="' . fm_esc(fm_url($acc)) . '">' . fm_esc($part . '\\') . '</a>';
+                    } else {
+                        $acc = rtrim($acc, '/') . '/' . $part;
+                        echo '<span class="material-icons" style="color:var(--muted);font-size:15px;">chevron_right</span>';
+                        echo '<a href="' . fm_esc(fm_url($acc)) . '">' . fm_esc($part) . '</a>';
+                    }
+                }
+            } else {
+                echo '<a href="' . fm_esc(fm_url('/')) . '">/</a>';
+                $parts = explode('/', trim($crumb_norm, '/'));
+                $acc = '';
+                foreach ($parts as $part) {
+                    if ($part === '') continue;
+                    $acc .= '/' . $part;
+                    echo '<span class="material-icons" style="color:var(--muted);font-size:15px;">chevron_right</span>';
+                    echo '<a href="' . fm_esc(fm_url($acc)) . '">' . fm_esc($part) . '</a>';
+                }
+            }
+        }
+        ?>
+      </div>
+
+      <form method="get" action="<?php echo fm_esc($self_url); ?>" class="jump-form">
+        <input type="text" name="go" value="<?php echo fm_esc($rel_path); ?>" placeholder="Jump to path..." title="Type any folder path and press Enter">
+        <button type="submit" class="btn btn-icon" title="Go"><span class="material-icons">arrow_forward</span></button>
+      </form>
+    </div>
+
+    <?php if ($edit_file !== ''): ?>
+    <!-- OPTIMIZED FILE EDITOR -->
+    <div class="card">
+      <form method="post" id="editorForm" action="<?php echo fm_esc(fm_url($rel_path)); ?>">
+        <input type="hidden" name="action" value="save_file">
+        <input type="hidden" name="tok" value="<?php echo fm_esc($csrf_token); ?>">
+        <input type="hidden" name="item" value="<?php echo fm_esc($edit_file); ?>">
+        <input type="hidden" name="bom" id="edBomInput" value="<?php echo $edit_bom ? '1' : '0'; ?>">
+
+        <div class="ed-head">
+          <div style="display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;">
+            <span class="material-icons" style="color:var(--accent);">edit_note</span>
+            <strong><?php echo fm_esc($edit_file); ?></strong>
+            <span class="badge" id="edSizeBadge"><?php echo fm_esc(fm_fmt_bytes($edit_size)); ?></span>
+            <?php if ($edit_readonly): ?><span class="badge" style="color:#f87171;">READ-ONLY</span><?php endif; ?>
+            <span class="badge" id="edDirtyBadge" style="display:none;color:#fbbf24;">UNSAVED</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;">
+            <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px;cursor:pointer;">
+              <input type="checkbox" name="backup" value="1" id="edBackupChk"> .bak
+            </label>
+            <a href="<?php echo fm_esc(fm_url($rel_path, 'dl=' . rawurlencode($edit_file))); ?>" class="btn btn-sm"><span class="material-icons" style="font-size:15px;">download</span> Download</a>
+            <a href="<?php echo fm_esc(fm_url($rel_path)); ?>" class="btn btn-sm" id="edBackBtn"><span class="material-icons" style="font-size:15px;">close</span> Close</a>
+            <button type="button" class="btn btn-primary btn-sm" id="edSaveBtn" <?php echo $edit_readonly ? 'disabled' : ''; ?>><span class="material-icons" style="font-size:15px;">save</span> Save (Ctrl+S)</button>
+          </div>
+        </div>
+
+        <div class="ed-draft" id="edDraftBar">
+          <span><span class="material-icons" style="font-size:15px;">restore</span> Unsaved browser draft found for this file.</span>
+          <div style="display:flex;gap:.35rem;">
+            <button type="button" class="btn btn-sm" id="btnRestoreDraft">Restore</button>
+            <button type="button" class="btn btn-sm btn-danger" id="btnDiscardDraft">Discard</button>
+          </div>
+        </div>
+
+        <div class="ed-toolbar">
+          <label>Enc:
+            <select name="encoding" id="edEnc">
+              <?php
+              $enc_opts = array('UTF-8', 'ISO-8859-1', 'WINDOWS-1252', 'UTF-16LE', 'UTF-16BE');
+              foreach ($enc_opts as $eo) {
+                  $sel = ($edit_enc === $eo) ? ' selected' : '';
+                  echo '<option value="' . fm_esc($eo) . '"' . $sel . '>' . fm_esc($eo) . '</option>';
+              }
+              ?>
+            </select>
+          </label>
+          <label>EOL:
+            <select name="eol" id="edEol">
+              <option value="LF"<?php echo ($edit_eol === 'LF') ? ' selected' : ''; ?>>LF (Unix)</option>
+              <option value="CRLF"<?php echo ($edit_eol === 'CRLF') ? ' selected' : ''; ?>>CRLF (Win)</option>
+              <option value="CR"<?php echo ($edit_eol === 'CR') ? ' selected' : ''; ?>>CR</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-sm" id="edBomBtn" title="Toggle Byte Order Mark">BOM: <span id="edBomLbl"><?php echo $edit_bom ? 'ON' : 'OFF'; ?></span></button>
+          <label>Tab:
+            <select id="edTabSize">
+              <option value="2">2</option>
+              <option value="4" selected>4</option>
+              <option value="8">8</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-sm" id="edLnBtn" title="Toggle Line Numbers"><span class="material-icons" style="font-size:15px;">format_list_numbered</span> LN</button>
+          <button type="button" class="btn btn-sm" id="edWrapBtn" title="Toggle Word Wrap"><span class="material-icons" style="font-size:15px;">wrap_text</span> Wrap</button>
+          <button type="button" class="btn btn-sm" id="edFindBtn" title="Find &amp; Replace (Ctrl+F)"><span class="material-icons" style="font-size:15px;">find_replace</span> Find</button>
+          <button type="button" class="btn btn-sm" id="edFsDec" title="Smaller Font">A-</button>
+          <button type="button" class="btn btn-sm" id="edFsInc" title="Larger Font">A+</button>
+          <button type="button" class="btn btn-sm" id="edCopyAllBtn" title="Copy entire file to OS clipboard"><span class="material-icons" style="font-size:15px;">content_copy</span> Copy</button>
+          <?php if ($edit_ext === 'json'): ?>
+            <button type="button" class="btn btn-sm" id="edJsonBtn" title="Validate &amp; Format JSON">Format JSON</button>
+          <?php endif; ?>
+        </div>
+
+        <div class="ed-find" id="edFindBar">
+          <input type="text" id="fQuery" placeholder="Find...">
+          <input type="text" id="fRepl" placeholder="Replace with...">
+          <label style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:3px;"><input type="checkbox" id="fCase"> Case</label>
+          <button type="button" class="btn btn-sm" id="fPrevBtn" title="Previous"><span class="material-icons" style="font-size:14px;">keyboard_arrow_up</span></button>
+          <button type="button" class="btn btn-sm" id="fNextBtn" title="Next"><span class="material-icons" style="font-size:14px;">keyboard_arrow_down</span></button>
+          <button type="button" class="btn btn-sm" id="fReplBtn">Replace</button>
+          <button type="button" class="btn btn-sm" id="fReplAllBtn">All</button>
+          <span id="fCount" style="font-size:11.5px;color:var(--muted);min-width:52px;">0/0</span>
+          <button type="button" class="rbtn" id="fCloseBtn" title="Close Find"><span class="material-icons" style="font-size:16px;">close</span></button>
+        </div>
+
+        <div class="ed-wrap">
+          <div class="ed-gutter" id="edGutter">1</div>
+          <textarea class="ed-ta" id="edTa" name="content" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" <?php echo $edit_readonly ? 'readonly' : ''; ?>>
+<?php echo fm_esc($edit_content); ?></textarea>
+        </div>
+
+        <div class="ed-status">
+          <div>Ln <strong id="stLn">1</strong>, Col <strong id="stCol">1</strong> &middot; Sel <strong id="stSel">0</strong></div>
+          <div>Lines <strong id="stLines">1</strong> &middot; Chars <strong id="stChars">0</strong> &middot; UTF-8 Bytes <strong id="stBytes">0</strong></div>
+          <div><strong id="stEnc"><?php echo fm_esc($edit_enc); ?></strong> &middot; <strong id="stEol"><?php echo fm_esc($edit_eol); ?></strong> &middot; BOM <strong id="stBom"><?php echo $edit_bom ? 'ON' : 'OFF'; ?></strong></div>
+        </div>
+      </form>
+    </div>
+
+    <?php else: ?>
+    <!-- DIRECTORY TOOLBAR -->
+    <div class="toolbar">
+      <div class="tb-group">
+        <button type="button" class="btn btn-primary" data-modal="uploadModal"><span class="material-icons">cloud_upload</span> Upload</button>
+        <button type="button" class="btn" data-modal="remoteModal"><span class="material-icons">link</span> Remote URL</button>
+        <button type="button" class="btn" data-modal="mkdirModal"><span class="material-icons">create_new_folder</span> Folder</button>
+        <button type="button" class="btn" data-modal="mkfileModal"><span class="material-icons">note_add</span> File</button>
+      </div>
+      <div class="tb-group">
+        <input type="text" id="liveFilter" placeholder="Filter this view..." style="background:var(--surface);border:1px solid var(--border);border-radius:7px;color:var(--text);padding:.38rem .6rem;font-size:12.5px;width:155px;outline:none;">
+        <a href="<?php echo fm_esc($fm_alt_view_url); ?>" class="btn btn-icon" title="Switch to <?php echo ($view_mode === 'grid') ? 'List' : 'Grid'; ?> View">
+          <span class="material-icons"><?php echo ($view_mode === 'grid') ? 'view_list' : 'grid_view'; ?></span>
+        </a>
+      </div>
+    </div>
+
+    <!-- CLIPBOARD BAR -->
+    <div class="clip-bar" id="clipBar" style="<?php echo ($fm_clip_count > 0) ? '' : 'display:none;'; ?>">
+      <span class="material-icons" style="color:var(--warn);">content_paste</span>
+      <span id="clipText">
+        <?php if ($fm_clip_count > 0): ?>
+          Clipboard: <strong><?php echo fm_esc($fm_clip_count); ?></strong> item(s) <?php echo ($fm_clip_op === 'cut') ? 'cut' : 'copied'; ?> from <code><?php echo fm_esc($fm_clip_dir); ?></code>
+        <?php endif; ?>
+      </span>
+      <div style="margin-left:auto;display:flex;gap:.35rem;">
+        <button type="button" class="btn btn-primary btn-sm" id="btnClipPaste"><span class="material-icons" style="font-size:15px;">content_paste_go</span> Paste Here</button>
+        <button type="button" class="btn btn-sm" id="btnClipClear">Clear</button>
+      </div>
+    </div>
+
+    <!-- BULK SELECTION BAR -->
+    <div class="bulk-bar" id="bulkBar">
+      <span><strong id="bulkCount">0</strong> selected</span>
+      <div style="margin-left:auto;display:flex;flex-wrap:wrap;gap:.35rem;">
+        <button type="button" class="btn btn-sm" id="bulkCopy"><span class="material-icons" style="font-size:15px;">content_copy</span> Copy</button>
+        <button type="button" class="btn btn-sm" id="bulkCut"><span class="material-icons" style="font-size:15px;">content_cut</span> Cut</button>
+        <button type="button" class="btn btn-sm" id="bulkTransfer"><span class="material-icons" style="font-size:15px;">drive_file_move</span> Move/Copy To</button>
+        <?php if (!empty($sys['ext_zip'])): ?>
+          <button type="button" class="btn btn-sm" id="bulkZip"><span class="material-icons" style="font-size:15px;">folder_zip</span> Zip</button>
+        <?php endif; ?>
+        <button type="button" class="btn btn-sm" id="bulkChmod"><span class="material-icons" style="font-size:15px;">admin_panel_settings</span> Chmod</button>
+        <button type="button" class="btn btn-sm btn-danger" id="bulkDelete"><span class="material-icons" style="font-size:15px;">delete</span> Delete</button>
+      </div>
+    </div>
+
+    <?php if ($search_q !== ''): ?>
+    <!-- DEEP SEARCH RESULTS -->
+    <div class="card">
+      <div class="ed-head">
+        <div><span class="material-icons" style="color:var(--accent);">search</span> Search results for <strong>"<?php echo fm_esc($search_q); ?>"</strong> (<?php echo count($search_results); ?><?php echo count($search_results) >= 150 ? '+' : ''; ?>)</div>
+        <a href="<?php echo fm_esc(fm_url($rel_path)); ?>" class="btn btn-sm">Clear Search</a>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Item</th><th>Location</th><th>Size</th><th>Perms</th><th style="text-align:right;">Open</th></tr></thead>
+          <tbody>
+          <?php if (empty($search_results)): ?>
+            <tr><td colspan="5" style="text-align:center;padding:2rem;color:var(--muted);">No matching files or folders found.</td></tr>
+          <?php else: foreach ($search_results as $sr):
+              $ic = fm_icon($sr['ext'], $sr['is_dir']);
+              if ($restrict) {
+                  $sr_parent = str_replace('\\', '/', dirname($sr['rel']));
+                  if ($sr_parent === '.' || $sr_parent === '/' || $sr_parent === '\\') $sr_parent = '';
+              } else {
+                  $sr_parent = str_replace('\\', '/', fm_parent_dir($sr['full']));
+              }
+          ?>
+            <tr>
+              <td>
+                <div class="item-cell">
+                  <span class="material-icons <?php echo fm_esc($ic[1]); ?>"><?php echo fm_esc($ic[0]); ?></span>
+                  <?php if ($sr['is_dir']): ?>
+                    <a href="<?php echo fm_esc(fm_url($sr['rel'])); ?>"><?php echo fm_esc($sr['name']); ?></a>
+                  <?php else: ?>
+                    <a href="<?php echo fm_esc(fm_url($sr_parent, 'edit=' . rawurlencode($sr['name']))); ?>"><?php echo fm_esc($sr['name']); ?></a>
+                  <?php endif; ?>
+                </div>
+              </td>
+              <td style="color:var(--muted);font-size:12px;"><a href="<?php echo fm_esc(fm_url($sr['is_dir'] ? $sr['rel'] : $sr_parent)); ?>"><?php echo fm_esc($sr_parent !== '' ? $sr_parent : '/'); ?></a></td>
+              <td><?php echo $sr['is_dir'] ? 'Folder' : fm_esc(fm_fmt_bytes($sr['size'])); ?></td>
+              <td><code><?php echo fm_esc($sr['perms']); ?></code></td>
+              <td>
+                <div class="row-acts">
+                  <a class="rbtn" title="Open Containing Folder" href="<?php echo fm_esc(fm_url($sr['is_dir'] ? $sr['rel'] : $sr_parent)); ?>"><span class="material-icons">folder_open</span></a>
+                  <?php if (!$sr['is_dir']): ?>
+                    <a class="rbtn" title="Download" href="<?php echo fm_esc(fm_url($sr_parent, 'dl=' . rawurlencode($sr['name']))); ?>"><span class="material-icons">download</span></a>
+                  <?php endif; ?>
+                </div>
+              </td>
+            </tr>
+          <?php endforeach; endif; ?>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <?php else: ?>
+    <!-- FILE BROWSER CARD -->
+    <div class="card">
+      <?php if ($dir_unreadable): ?>
+        <div style="padding:2rem;text-align:center;color:#f87171;">Cannot read this directory (permission denied or <code>scandir</code> disabled).</div>
+      <?php elseif ($view_mode === 'grid'): ?>
+        <!-- GRID VIEW -->
+        <div style="padding:.6rem 1rem;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;background:var(--surface2);font-size:12px;">
+          <label style="display:flex;align-items:center;gap:.4rem;cursor:pointer;"><input type="checkbox" id="chkAll"> Select All</label>
+          <span style="color:var(--muted);"><?php echo count($folders); ?> folder(s) &middot; <?php echo count($files); ?> file(s) &middot; <?php echo fm_esc(fm_fmt_bytes($total_dir_bytes)); ?></span>
+        </div>
+        <div class="grid-view" id="itemContainer">
+          <?php if ($can_go_up): ?>
+            <div class="gcard fm-item" data-filter=".. parent">
+              <a href="<?php echo fm_esc(fm_url($parent_rel)); ?>" class="gicon"><span class="material-icons" style="color:var(--muted);">subdirectory_arrow_left</span></a>
+              <a href="<?php echo fm_esc(fm_url($parent_rel)); ?>" class="gname">.. (Up)</a>
+              <div class="gmeta">Parent</div>
+            </div>
+          <?php endif; ?>
+          <?php if (empty($folders) && empty($files)): ?>
+            <div style="grid-column:1/-1;text-align:center;padding:2rem;color:var(--muted);">Empty directory.</div>
+          <?php endif; ?>
+          <?php foreach (array_merge($folders, $files) as $it):
+              $ic = fm_icon($it['ext'], $it['is_dir']);
+              $nm_enc = rawurlencode($it['name']);
+              $raw_url = fm_url($rel_path, 'raw=' . $nm_enc);
+              $pk = $it['is_img'] ? 'img' : ($it['is_audio'] ? 'audio' : ($it['is_video'] ? 'video' : ($it['is_pdf'] ? 'pdf' : '')));
+          ?>
+            <div class="gcard fm-item" data-filter="<?php echo fm_esc(strtolower($it['name'])); ?>">
+              <input type="checkbox" class="gchk item-chk" value="<?php echo fm_esc($it['name']); ?>">
+              <?php if ($it['is_img']): ?>
+                <a href="javascript:void(0)" data-act="preview" data-kind="img" data-name="<?php echo fm_esc($it['name']); ?>" data-url="<?php echo fm_esc($raw_url); ?>"><img class="gthumb" src="<?php echo fm_esc($raw_url); ?>" alt=""></a>
+              <?php elseif ($it['is_dir']): ?>
+                <a href="<?php echo fm_esc(fm_url($it['rel'])); ?>" class="gicon"><span class="material-icons <?php echo fm_esc($ic[1]); ?>"><?php echo fm_esc($ic[0]); ?></span></a>
+              <?php elseif ($pk !== ''): ?>
+                <a href="javascript:void(0)" class="gicon" data-act="preview" data-kind="<?php echo fm_esc($pk); ?>" data-name="<?php echo fm_esc($it['name']); ?>" data-url="<?php echo fm_esc($raw_url); ?>"><span class="material-icons <?php echo fm_esc($ic[1]); ?>"><?php echo fm_esc($ic[0]); ?></span></a>
+              <?php else: ?>
+                <a href="<?php echo fm_esc(fm_url($rel_path, 'edit=' . $nm_enc)); ?>" class="gicon"><span class="material-icons <?php echo fm_esc($ic[1]); ?>"><?php echo fm_esc($ic[0]); ?></span></a>
+              <?php endif; ?>
+              <div class="gname" title="<?php echo fm_esc($it['name']); ?>"><?php echo fm_esc($it['name']); ?></div>
+              <div class="gmeta"><?php echo $it['is_dir'] ? 'Folder' : fm_esc(fm_fmt_bytes($it['size'])); ?> &middot; <?php echo fm_esc($it['perms']); ?></div>
+              <div class="row-acts">
+                <button type="button" class="rbtn" title="Info" data-act="info" data-name="<?php echo fm_esc($it['name']); ?>"><span class="material-icons" style="font-size:15px;">info</span></button>
+                <a class="rbtn" title="Download" href="<?php echo fm_esc(fm_url($rel_path, 'dl=' . $nm_enc)); ?>"><span class="material-icons" style="font-size:15px;">download</span></a>
+                <?php if (!$it['is_self']): ?>
+                  <button type="button" class="rbtn" title="Rename" data-act="rename" data-name="<?php echo fm_esc($it['name']); ?>"><span class="material-icons" style="font-size:15px;">drive_file_rename_outline</span></button>
+                  <button type="button" class="rbtn del" title="Delete" data-act="del" data-name="<?php echo fm_esc($it['name']); ?>"><span class="material-icons" style="font-size:15px;">delete</span></button>
+                <?php endif; ?>
+              </div>
+            </div>
+          <?php endforeach; ?>
+        </div>
+
+      <?php else: ?>
+        <!-- TABLE LIST VIEW -->
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:36px;"><input type="checkbox" id="chkAll" title="Select All"></th>
+                <th><a href="<?php echo fm_esc(fm_sort_url('name')); ?>">Name<?php echo ($sort === 'name') ? ($order === 'asc' ? ' ▲' : ' ▼') : ''; ?></a></th>
+                <th><a href="<?php echo fm_esc(fm_sort_url('size')); ?>">Size<?php echo ($sort === 'size') ? ($order === 'asc' ? ' ▲' : ' ▼') : ''; ?></a></th>
+                <th><a href="<?php echo fm_esc(fm_sort_url('perms')); ?>">Perms<?php echo ($sort === 'perms') ? ($order === 'asc' ? ' ▲' : ' ▼') : ''; ?></a></th>
+                <th><a href="<?php echo fm_esc(fm_sort_url('mtime')); ?>">Modified<?php echo ($sort === 'mtime') ? ($order === 'asc' ? ' ▲' : ' ▼') : ''; ?></a></th>
+                <th style="text-align:right;">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="itemContainer">
+              <?php if ($can_go_up): ?>
+              <tr>
+                <td></td>
+                <td colspan="5"><a href="<?php echo fm_esc(fm_url($parent_rel)); ?>" class="item-cell"><span class="material-icons" style="color:var(--muted);">subdirectory_arrow_left</span> .. (Parent Directory)</a></td>
+              </tr>
+              <?php endif; ?>
+
+              <?php if (empty($folders) && empty($files)): ?>
+              <tr><td colspan="6" style="text-align:center;padding:2rem;color:var(--muted);">This directory is empty.</td></tr>
+              <?php endif; ?>
+
+              <?php foreach (array_merge($folders, $files) as $it):
+                  $ic = fm_icon($it['ext'], $it['is_dir']);
+                  $nm_enc = rawurlencode($it['name']);
+                  $raw_url = fm_url($rel_path, 'raw=' . $nm_enc);
+                  $pk = $it['is_img'] ? 'img' : ($it['is_audio'] ? 'audio' : ($it['is_video'] ? 'video' : ($it['is_pdf'] ? 'pdf' : '')));
+                  $dt_s = ($it['mtime'] > 0) ? @date('Y-m-d H:i', $it['mtime']) : '—';
+              ?>
+              <tr class="fm-item" data-filter="<?php echo fm_esc(strtolower($it['name'])); ?>">
+                <td><input type="checkbox" class="item-chk" value="<?php echo fm_esc($it['name']); ?>"></td>
+                <td>
+                  <div class="item-cell">
+                    <span class="material-icons <?php echo fm_esc($ic[1]); ?>"><?php echo fm_esc($ic[0]); ?></span>
+                    <?php if ($it['is_dir']): ?>
+                      <a href="<?php echo fm_esc(fm_url($it['rel'])); ?>"><?php echo fm_esc($it['name']); ?></a>
+                    <?php elseif ($pk !== ''): ?>
+                      <a href="javascript:void(0)" data-act="preview" data-kind="<?php echo fm_esc($pk); ?>" data-name="<?php echo fm_esc($it['name']); ?>" data-url="<?php echo fm_esc($raw_url); ?>"><?php echo fm_esc($it['name']); ?></a>
+                    <?php elseif ($it['is_zip']): ?>
+                      <span><?php echo fm_esc($it['name']); ?></span>
+                    <?php else: ?>
+                      <a href="<?php echo fm_esc(fm_url($rel_path, 'edit=' . $nm_enc)); ?>"><?php echo fm_esc($it['name']); ?></a>
+                    <?php endif; ?>
+                    <?php if ($it['is_link']): ?><span class="badge">LINK</span><?php endif; ?>
+                    <?php if ($it['is_self']): ?><span class="badge" style="color:var(--accent);">SELF</span><?php endif; ?>
+                    <?php if (!$it['writable']): ?><span class="badge" style="color:#f87171;">RO</span><?php endif; ?>
+                  </div>
+                </td>
+                <td style="color:var(--muted);"><?php echo $it['is_dir'] ? 'Folder' : fm_esc(fm_fmt_bytes($it['size'])); ?></td>
+                <td><code title="<?php echo fm_esc($it['sym']); ?>"><?php echo fm_esc($it['perms']); ?></code></td>
+                <td style="color:var(--muted);"><?php echo fm_esc($dt_s); ?></td>
+                <td>
+                  <div class="row-acts">
+                    <?php if (!$it['is_dir']): ?>
+                      <?php if ($pk !== ''): ?>
+                        <button type="button" class="rbtn" title="Preview" data-act="preview" data-kind="<?php echo fm_esc($pk); ?>" data-name="<?php echo fm_esc($it['name']); ?>" data-url="<?php echo fm_esc($raw_url); ?>"><span class="material-icons">visibility</span></button>
+                      <?php else: ?>
+                        <a class="rbtn" title="Edit" href="<?php echo fm_esc(fm_url($rel_path, 'edit=' . $nm_enc)); ?>"><span class="material-icons">edit</span></a>
+                      <?php endif; ?>
+                    <?php endif; ?>
+                    <a class="rbtn" title="Download<?php echo $it['is_dir'] ? ' as ZIP' : ''; ?>" href="<?php echo fm_esc(fm_url($rel_path, 'dl=' . $nm_enc)); ?>"><span class="material-icons">download</span></a>
+                    <button type="button" class="rbtn" title="Copy to Clipboard" data-act="copy" data-name="<?php echo fm_esc($it['name']); ?>"><span class="material-icons">content_copy</span></button>
+                    <?php if (!$it['is_self']): ?>
+                      <button type="button" class="rbtn" title="Cut to Clipboard" data-act="cut" data-name="<?php echo fm_esc($it['name']); ?>"><span class="material-icons">content_cut</span></button>
+                    <?php endif; ?>
+                    <button type="button" class="rbtn" title="Duplicate" data-act="dup" data-name="<?php echo fm_esc($it['name']); ?>"><span class="material-icons">file_copy</span></button>
+                    <?php if (!$it['is_self']): ?>
+                      <button type="button" class="rbtn" title="Rename" data-act="rename" data-name="<?php echo fm_esc($it['name']); ?>"><span class="material-icons">drive_file_rename_outline</span></button>
+                    <?php endif; ?>
+                    <button type="button" class="rbtn" title="Chmod" data-act="chmod" data-name="<?php echo fm_esc($it['name']); ?>" data-perms="<?php echo fm_esc($it['perms']); ?>" data-is-dir="<?php echo $it['is_dir'] ? '1' : '0'; ?>"><span class="material-icons">admin_panel_settings</span></button>
+                    <?php if (!empty($sys['ext_zip'])): ?>
+                      <?php if ($it['is_zip']): ?>
+                        <button type="button" class="rbtn" title="Unzip Here" data-act="unzip" data-name="<?php echo fm_esc($it['name']); ?>"><span class="material-icons">unarchive</span></button>
+                      <?php else: ?>
+                        <button type="button" class="rbtn" title="Zip" data-act="zip" data-name="<?php echo fm_esc($it['name']); ?>"><span class="material-icons">folder_zip</span></button>
+                      <?php endif; ?>
+                    <?php endif; ?>
+                    <button type="button" class="rbtn" title="Info &amp; Hashes" data-act="info" data-name="<?php echo fm_esc($it['name']); ?>"><span class="material-icons">info</span></button>
+                    <?php if (!$it['is_self']): ?>
+                      <button type="button" class="rbtn del" title="Delete" data-act="del" data-name="<?php echo fm_esc($it['name']); ?>"><span class="material-icons">delete</span></button>
+                    <?php endif; ?>
+                  </div>
+                </td>
+              </tr>
+              <?php endforeach; ?>
+            </tbody>
+          </table>
+        </div>
+        <div style="padding:.5rem .85rem;background:var(--surface2);border-top:1px solid var(--border);font-size:12px;color:var(--muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:.5rem;">
+          <span><?php echo count($folders); ?> folder(s) &middot; <?php echo count($files); ?> file(s) &middot; <?php echo fm_esc(fm_fmt_bytes($total_dir_bytes)); ?></span>
+          <span>Path: <code><?php echo fm_esc($current_dir); ?></code></span>
+        </div>
+      <?php endif; ?>
+    </div>
+    <?php endif; ?>
+    <?php endif; ?>
+  </main>
+</div>
+
+<!-- MODALS -->
+<div class="modal-bg" id="uploadModal">
+  <div class="modal">
+    <div class="modal-h"><h3><span class="material-icons">cloud_upload</span> Upload Files</h3><button type="button" class="rbtn" data-close><span class="material-icons">close</span></button></div>
+    <form method="post" enctype="multipart/form-data" action="<?php echo fm_esc(fm_url($rel_path)); ?>">
+      <input type="hidden" name="action" value="upload">
+      <input type="hidden" name="tok" value="<?php echo fm_esc($csrf_token); ?>">
+      <div class="dropzone" id="dropzone">
+        <span class="material-icons" style="font-size:32px;color:var(--accent);">upload_file</span>
+        <div style="margin-top:.35rem;">Drop files here or click to browse</div>
+        <div style="font-size:11px;margin-top:.25rem;">Server limit: <?php echo fm_esc($sys['upload_max']); ?> / file &middot; <?php echo fm_esc($sys['post_max']); ?> total</div>
+      </div>
+      <input type="file" name="files[]" id="uploadInput" multiple required>
+      <div id="uploadList" style="font-size:12px;color:var(--muted);margin-top:.5rem;max-height:110px;overflow:auto;"></div>
+      <div class="modal-f">
+        <button type="button" class="btn" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Upload</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="remoteModal">
+  <div class="modal">
+    <div class="modal-h"><h3><span class="material-icons">link</span> Remote URL Fetch</h3><button type="button" class="rbtn" data-close><span class="material-icons">close</span></button></div>
+    <form method="post" action="<?php echo fm_esc(fm_url($rel_path)); ?>">
+      <input type="hidden" name="action" value="remote_upload">
+      <input type="hidden" name="tok" value="<?php echo fm_esc($csrf_token); ?>">
+      <label class="fld">File URL (HTTP/HTTPS)</label>
+      <input type="url" name="url" placeholder="https://example.com/file.zip" required>
+      <label class="fld">Save As (optional — auto-detected from headers/URL)</label>
+      <input type="text" name="filename" placeholder="archive.zip">
+      <label style="display:flex;align-items:center;gap:.45rem;margin-top:.75rem;font-size:12.5px;color:var(--muted);cursor:pointer;">
+        <input type="checkbox" name="verify_ssl" value="1" <?php echo !empty($FM_CONFIG['remote_ssl_default']) ? 'checked' : ''; ?>> Verify SSL certificate (uncheck only for old PHP 5 CA bundles)
+      </label>
+      <div style="font-size:11.5px;color:var(--muted);margin-top:.45rem;">Max size: <?php echo fm_esc(fm_fmt_bytes($FM_CONFIG['remote_max_bytes'])); ?> &middot; Engine: <?php echo $sys['ext_curl'] ? 'cURL streaming' : 'stream fallback'; ?></div>
+      <div class="modal-f">
+        <button type="button" class="btn" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Fetch File</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="mkdirModal">
+  <div class="modal">
+    <div class="modal-h"><h3><span class="material-icons">create_new_folder</span> New Folder</h3><button type="button" class="rbtn" data-close><span class="material-icons">close</span></button></div>
+    <form method="post" action="<?php echo fm_esc(fm_url($rel_path)); ?>">
+      <input type="hidden" name="action" value="mkdir">
+      <input type="hidden" name="tok" value="<?php echo fm_esc($csrf_token); ?>">
+      <label class="fld">Folder Name</label>
+      <input type="text" name="name" placeholder="new-folder" required>
+      <div class="modal-f"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn btn-primary">Create</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="mkfileModal">
+  <div class="modal">
+    <div class="modal-h"><h3><span class="material-icons">note_add</span> New File</h3><button type="button" class="rbtn" data-close><span class="material-icons">close</span></button></div>
+    <form method="post" action="<?php echo fm_esc(fm_url($rel_path)); ?>">
+      <input type="hidden" name="action" value="mkfile">
+      <input type="hidden" name="tok" value="<?php echo fm_esc($csrf_token); ?>">
+      <label class="fld">File Name</label>
+      <input type="text" name="name" placeholder="notes.txt" required>
+      <div class="modal-f"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn btn-primary">Create</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="renameModal">
+  <div class="modal">
+    <div class="modal-h"><h3><span class="material-icons">drive_file_rename_outline</span> Rename</h3><button type="button" class="rbtn" data-close><span class="material-icons">close</span></button></div>
+    <form method="post" action="<?php echo fm_esc(fm_url($rel_path)); ?>">
+      <input type="hidden" name="action" value="rename">
+      <input type="hidden" name="tok" value="<?php echo fm_esc($csrf_token); ?>">
+      <input type="hidden" name="old_name" id="renameOld">
+      <label class="fld">New Name</label>
+      <input type="text" name="new_name" id="renameNew" required>
+      <div class="modal-f"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn btn-primary">Rename</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="chmodModal">
+  <div class="modal">
+    <div class="modal-h"><h3><span class="material-icons">admin_panel_settings</span> Permissions (Chmod)</h3><button type="button" class="rbtn" data-close><span class="material-icons">close</span></button></div>
+    <form method="post" action="<?php echo fm_esc(fm_url($rel_path)); ?>">
+      <input type="hidden" name="action" value="chmod">
+      <input type="hidden" name="tok" value="<?php echo fm_esc($csrf_token); ?>">
+      <input type="hidden" name="item" id="chmodItem">
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:.4rem;">Item: <strong id="chmodLabel" style="color:var(--text);"></strong></div>
+      <div class="perm-grid">
+        <div></div><div>Read</div><div>Write</div><div>Exec</div>
+        <div class="plbl">Owner</div>
+        <div><input type="checkbox" id="pm_ur"></div><div><input type="checkbox" id="pm_uw"></div><div><input type="checkbox" id="pm_ux"></div>
+        <div class="plbl">Group</div>
+        <div><input type="checkbox" id="pm_gr"></div><div><input type="checkbox" id="pm_gw"></div><div><input type="checkbox" id="pm_gx"></div>
+        <div class="plbl">Other</div>
+        <div><input type="checkbox" id="pm_or"></div><div><input type="checkbox" id="pm_ow"></div><div><input type="checkbox" id="pm_ox"></div>
+      </div>
+      <label class="fld">Octal Mode</label>
+      <input type="text" name="mode" id="chmodMode" maxlength="4" pattern="[0-7]{3,4}" required>
+      <label id="chmodRecWrap" style="display:flex;align-items:center;gap:.45rem;margin-top:.65rem;font-size:12.5px;color:var(--muted);cursor:pointer;">
+        <input type="checkbox" name="recursive" value="1"> Apply recursively to contents
+      </label>
+      <div class="modal-f"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn btn-primary">Apply</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="transferModal">
+  <div class="modal">
+    <div class="modal-h"><h3><span class="material-icons">drive_file_move</span> Move / Copy Selected</h3><button type="button" class="rbtn" data-close><span class="material-icons">close</span></button></div>
+    <form method="post" id="transferForm" action="<?php echo fm_esc(fm_url($rel_path)); ?>">
+      <input type="hidden" name="action" value="transfer">
+      <input type="hidden" name="tok" value="<?php echo fm_esc($csrf_token); ?>">
+      <div id="transferItems"></div>
+      <label class="fld">Operation</label>
+      <select name="op"><option value="copy">Copy</option><option value="move">Move</option></select>
+      <label class="fld">Destination Folder Path</label>
+      <input type="text" name="dest" value="<?php echo fm_esc($rel_path); ?>" required>
+      <div class="modal-f"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn btn-primary">Execute</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="bulkZipModal">
+  <div class="modal">
+    <div class="modal-h"><h3><span class="material-icons">folder_zip</span> Create ZIP Archive</h3><button type="button" class="rbtn" data-close><span class="material-icons">close</span></button></div>
+    <form method="post" id="bulkZipForm" action="<?php echo fm_esc(fm_url($rel_path)); ?>">
+      <input type="hidden" name="action" value="bulk">
+      <input type="hidden" name="bulk_op" value="zip">
+      <input type="hidden" name="tok" value="<?php echo fm_esc($csrf_token); ?>">
+      <div id="bulkZipItems"></div>
+      <label class="fld">Archive Filename</label>
+      <input type="text" name="zip_name" value="archive_<?php echo date('Ymd_His'); ?>.zip" required>
+      <div class="modal-f"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn btn-primary">Create ZIP</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="bulkChmodModal">
+  <div class="modal">
+    <div class="modal-h"><h3><span class="material-icons">admin_panel_settings</span> Bulk Chmod</h3><button type="button" class="rbtn" data-close><span class="material-icons">close</span></button></div>
+    <form method="post" id="bulkChmodForm" action="<?php echo fm_esc(fm_url($rel_path)); ?>">
+      <input type="hidden" name="action" value="bulk">
+      <input type="hidden" name="bulk_op" value="chmod">
+      <input type="hidden" name="tok" value="<?php echo fm_esc($csrf_token); ?>">
+      <div id="bulkChmodItems"></div>
+      <label class="fld">Octal Mode (e.g. 0755 or 0644)</label>
+      <input type="text" name="bulk_mode" value="0644" pattern="[0-7]{3,4}" required>
+      <div class="modal-f"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn btn-primary">Apply</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-bg" id="infoModal">
+  <div class="modal">
+    <div class="modal-h"><h3><span class="material-icons">info</span> File Details &amp; Hashes</h3><button type="button" class="rbtn" data-close><span class="material-icons">close</span></button></div>
+    <table class="info-tbl" id="infoTbl"><tr><td colspan="2" style="color:var(--muted);">Loading...</td></tr></table>
+    <div class="modal-f"><button type="button" class="btn" data-close>Close</button></div>
+  </div>
+</div>
+
+<div class="modal-bg" id="previewModal">
+  <div class="modal modal-lg">
+    <div class="modal-h">
+      <h3 id="previewTitle">Preview</h3>
+      <div style="display:flex;gap:.35rem;">
+        <a id="previewRaw" href="#" target="_blank" class="btn btn-sm">Open Raw</a>
+        <a id="previewDl" href="#" class="btn btn-sm btn-primary">Download</a>
+        <button type="button" class="rbtn" data-close><span class="material-icons">close</span></button>
+      </div>
+    </div>
+    <div id="previewBody"></div>
+  </div>
+</div>
+
+<!-- FLOATING SCROLL UP / DOWN -->
+<div class="fab-nav">
+  <button type="button" id="btnScrollTop" title="Scroll to Top"><span class="material-icons">keyboard_arrow_up</span></button>
+  <button type="button" id="btnScrollBot" title="Scroll to Bottom"><span class="material-icons">keyboard_arrow_down</span></button>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+  'use strict';
+  var FM = <?php echo $fm_js_json; ?>;
+
+  // ---------- Safe Browser Storage ----------
+  var fmLS = {
+    get: function(k, def){
+      try {
+        var v = window.localStorage.getItem(k);
+        return v === null ? def : JSON.parse(v);
+      } catch(e) { return def; }
+    },
+    set: function(k, val){
+      try { window.localStorage.setItem(k, JSON.stringify(val)); return true; }
+      catch(e) { return false; }
+    },
+    del: function(k){
+      try { window.localStorage.removeItem(k); } catch(e) {}
+    }
+  };
+
+  function el(id){ return document.getElementById(id); }
+
+  var toastTimer = null;
+  function toast(msg){
+    var t = el('toast');
+    if (!t) return;
+    t.textContent = msg;
+    t.style.display = 'block';
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function(){ t.style.display = 'none'; }, 3000);
+  }
+
+  function copyText(txt){
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(function(){ toast('Copied to clipboard.'); }, function(){ fallbackCopy(txt); });
+    } else {
+      fallbackCopy(txt);
+    }
+  }
+  function fallbackCopy(txt){
+    var ta = document.createElement('textarea');
+    ta.value = txt;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); toast('Copied to clipboard.'); }
+    catch(e) { toast('Copy blocked by browser.'); }
+    document.body.removeChild(ta);
+  }
+
+  function fmXhr(method, url, bodyStr, cb){
+    var x = new XMLHttpRequest();
+    x.open(method, url, true);
+    if (method === 'POST') {
+      x.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+    }
+    x.onreadystatechange = function(){
+      if (x.readyState !== 4) return;
+      cb(x.status, x.responseText);
+    };
+    x.send(bodyStr || null);
+  }
+
+  function encodeFields(obj){
+    var parts = [];
+    for (var k in obj) {
+      if (!obj.hasOwnProperty(k)) continue;
+      var v = obj[k];
+      if (v instanceof Array) {
+        for (var i = 0; i < v.length; i++) {
+          parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(v[i]));
+        }
+      } else {
+        parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(v));
+      }
+    }
+    return parts.join('&');
+  }
+
+  function fmPost(fields){
+    var f = document.createElement('form');
+    f.method = 'POST';
+    f.action = FM.self + '?p=' + encodeURIComponent(FM.rel)
+      + (FM.sort !== 'name' ? '&sort=' + encodeURIComponent(FM.sort) : '')
+      + (FM.order !== 'asc' ? '&dir=' + encodeURIComponent(FM.order) : '')
+      + (FM.view !== 'list' ? '&view=' + encodeURIComponent(FM.view) : '');
+    fields.tok = FM.tok;
+    for (var k in fields) {
+      if (!fields.hasOwnProperty(k)) continue;
+      var v = fields[k];
+      if (v instanceof Array) {
+        for (var i = 0; i < v.length; i++) {
+          var ih = document.createElement('input');
+          ih.type = 'hidden'; ih.name = k; ih.value = v[i];
+          f.appendChild(ih);
+        }
+      } else {
+        var inp = document.createElement('input');
+        inp.type = 'hidden'; inp.name = k; inp.value = v;
+        f.appendChild(inp);
+      }
+    }
+    document.body.appendChild(f);
+    f.submit();
+  }
+
+  // ---------- Modals ----------
+  function openModal(id){
+    closeModals();
+    var m = el(id);
+    if (m) m.className = 'modal-bg open';
+  }
+  function closeModals(){
+    var ms = document.querySelectorAll('.modal-bg');
+    for (var i = 0; i < ms.length; i++) ms[i].className = 'modal-bg';
+    var pb = el('previewBody');
+    if (pb) pb.innerHTML = '';
+  }
+  document.addEventListener('click', function(e){
+    var tgt = e.target;
+    if (tgt && tgt.className === 'modal-bg open') closeModals();
+    var closeBtn = closestAttr(tgt, 'data-close');
+    if (closeBtn) closeModals();
+    var modBtn = closestAttr(tgt, 'data-modal');
+    if (modBtn) openModal(modBtn.getAttribute('data-modal'));
+  });
+
+  function closestAttr(node, attr){
+    while (node && node.nodeType === 1) {
+      if (node.hasAttribute(attr)) return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+
+  // ---------- Theme & Sidebar ----------
+  function applyTheme(t){
+    document.documentElement.setAttribute('data-theme', t);
+    try { window.localStorage.setItem('fm_theme', t); } catch(e) {}
+    var ic = el('themeIcon');
+    if (ic) ic.textContent = (t === 'light') ? 'dark_mode' : 'light_mode';
+  }
+  applyTheme(document.documentElement.getAttribute('data-theme') || 'dark');
+  if (el('btnTheme')) {
+    el('btnTheme').onclick = function(){
+      var cur = document.documentElement.getAttribute('data-theme') || 'dark';
+      applyTheme(cur === 'dark' ? 'light' : 'dark');
+    };
+  }
+
+  var sidebar = el('sidebar');
+  if (sidebar && window.innerWidth > 860 && fmLS.get('fm_sb_collapsed', false)) {
+    sidebar.className = 'sidebar collapsed';
+  }
+  if (el('btnSidebar') && sidebar) {
+    el('btnSidebar').onclick = function(){
+      if (window.innerWidth <= 860) {
+        sidebar.className = (sidebar.className.indexOf('open') !== -1) ? 'sidebar' : 'sidebar open';
+      } else {
+        var col = sidebar.className.indexOf('collapsed') !== -1;
+        sidebar.className = col ? 'sidebar' : 'sidebar collapsed';
+        fmLS.set('fm_sb_collapsed', !col);
+      }
+    };
+  }
+
+  if (el('btnHistBack')) el('btnHistBack').onclick = function(){ window.history.back(); };
+  if (el('btnHistFwd'))  el('btnHistFwd').onclick  = function(){ window.history.forward(); };
+  if (el('btnScrollTop')) el('btnScrollTop').onclick = function(){ window.scrollTo(0, 0); };
+  if (el('btnScrollBot')) el('btnScrollBot').onclick = function(){ window.scrollTo(0, document.body.scrollHeight); };
+
+  if (el('btnResetPrefs')) {
+    el('btnResetPrefs').onclick = function(){
+      if (!confirm('Clear saved bookmarks, recents, theme, and editor preferences in this browser?')) return;
+      ['fm_theme','fm_sb_collapsed','fm_bookmarks','fm_recent','fm_ed_wrap','fm_ed_ln','fm_ed_tab','fm_ed_fs'].forEach(function(k){ fmLS.del(k); });
+      toast('Browser preferences reset.');
+      setTimeout(function(){ window.location.reload(); }, 500);
+    };
+  }
+
+  // ---------- Bookmarks & Recent Folders ----------
+  function shortLabel(p){
+    if (!p) return 'Root';
+    var s = p.replace(/\\/g, '/').replace(/\/+$/, '');
+    var parts = s.split('/');
+    return parts[parts.length - 1] || p;
+  }
+
+  function renderNavList(containerId, items, removable){
+    var box = el(containerId);
+    if (!box) return;
+    box.innerHTML = '';
+    if (!items || !items.length) {
+      var emp = document.createElement('div');
+      emp.style.fontSize = '12px';
+      emp.style.color = 'var(--muted)';
+      emp.textContent = removable ? 'No bookmarks yet.' : 'Empty.';
+      box.appendChild(emp);
+      return;
+    }
+    for (var i = 0; i < items.length; i++) {
+      (function(idx, it){
+        var row = document.createElement('div');
+        row.className = 'sb-btn';
+        var a = document.createElement('a');
+        a.className = 'sbl';
+        a.style.color = 'var(--text)';
+        a.style.flex = '1';
+        a.href = FM.self + '?p=' + encodeURIComponent(it.path);
+        a.title = it.path || '/';
+        var ic = document.createElement('span');
+        ic.className = 'material-icons';
+        ic.style.fontSize = '15px';
+        ic.style.color = removable ? '#fbbf24' : 'var(--muted)';
+        ic.textContent = removable ? 'star' : 'folder';
+        var sp = document.createElement('span');
+        sp.textContent = it.label || shortLabel(it.path);
+        sp.style.overflow = 'hidden'; sp.style.textOverflow = 'ellipsis';
+        a.appendChild(ic); a.appendChild(sp);
+        row.appendChild(a);
+        if (removable) {
+          var rm = document.createElement('button');
+          rm.type = 'button'; rm.className = 'rbtn'; rm.title = 'Remove';
+          rm.innerHTML = '<span class="material-icons" style="font-size:14px;">close</span>';
+          rm.onclick = function(ev){
+            ev.stopPropagation();
+            var bms = fmLS.get('fm_bookmarks', []);
+            bms.splice(idx, 1);
+            fmLS.set('fm_bookmarks', bms);
+            renderNavList('bmList', bms, true);
+          };
+          row.appendChild(rm);
+        }
+        box.appendChild(row);
+      })(i, items[i]);
+    }
+  }
+
+  var bms = fmLS.get('fm_bookmarks', []);
+  renderNavList('bmList', bms, true);
+  if (el('btnAddBm')) {
+    el('btnAddBm').onclick = function(){
+      var list = fmLS.get('fm_bookmarks', []);
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].path === FM.rel) { toast('Already bookmarked.'); return; }
+      }
+      var lbl = prompt('Bookmark label:', shortLabel(FM.rel));
+      if (lbl === null) return;
+      list.unshift({ path: FM.rel, label: lbl || shortLabel(FM.rel) });
+      fmLS.set('fm_bookmarks', list);
+      renderNavList('bmList', list, true);
+      toast('Bookmark saved.');
+    };
+  }
+
+  var rec = fmLS.get('fm_recent', []);
+  if (!FM.editFile) {
+    var nextRec = [{ path: FM.rel, label: shortLabel(FM.rel) }];
+    for (var ri = 0; ri < rec.length && nextRec.length < 8; ri++) {
+      if (rec[ri].path !== FM.rel) nextRec.push(rec[ri]);
+    }
+    rec = nextRec;
+    fmLS.set('fm_recent', rec);
+  }
+  renderNavList('recentList', rec, false);
+  if (el('btnClearRecent')) {
+    el('btnClearRecent').onclick = function(){
+      fmLS.del('fm_recent');
+      renderNavList('recentList', [], false);
+    };
+  }
+
+  // ---------- Live Filter & Checkboxes ----------
+  if (el('liveFilter')) {
+    el('liveFilter').addEventListener('input', function(){
+      var q = this.value.toLowerCase();
+      var rows = document.querySelectorAll('.fm-item');
+      for (var i = 0; i < rows.length; i++) {
+        var df = rows[i].getAttribute('data-filter') || '';
+        rows[i].style.display = (q === '' || df.indexOf(q) !== -1) ? '' : 'none';
+      }
+    });
+  }
+
+  function selectedItems(){
+    var chks = document.querySelectorAll('.item-chk:checked');
+    var out = [];
+    for (var i = 0; i < chks.length; i++) out.push(chks[i].value);
+    return out;
+  }
+
+  function syncBulkBar(){
+    var sel = selectedItems();
+    var bar = el('bulkBar');
+    if (bar) bar.className = sel.length ? 'bulk-bar show' : 'bulk-bar';
+    if (el('bulkCount')) el('bulkCount').textContent = sel.length;
+  }
+
+  if (el('chkAll')) {
+    el('chkAll').addEventListener('change', function(){
+      var chks = document.querySelectorAll('.item-chk');
+      for (var i = 0; i < chks.length; i++) chks[i].checked = this.checked;
+      syncBulkBar();
+    });
+  }
+  document.addEventListener('change', function(e){
+    if (e.target && e.target.className && e.target.className.indexOf('item-chk') !== -1) syncBulkBar();
+  });
+
+  function fillHiddenItems(containerId, items){
+    var box = el(containerId);
+    if (!box) return;
+    box.innerHTML = '';
+    for (var i = 0; i < items.length; i++) {
+      var h = document.createElement('input');
+      h.type = 'hidden'; h.name = 'items[]'; h.value = items[i];
+      box.appendChild(h);
+    }
+  }
+
+  // ---------- Clipboard Actions ----------
+  function setClipboard(op, items){
+    if (!items.length) { toast('Select at least one item.'); return; }
+    var body = encodeFields({ action: 'clip_set', op: op, 'items[]': items, ajax: '1', tok: FM.tok });
+    fmXhr('POST', FM.self + '?p=' + encodeURIComponent(FM.rel), body, function(st, txt){
+      try {
+        var res = JSON.parse(txt);
+        toast(res.msg || 'Done');
+        if (res.ok) {
+          var cb = el('clipBar'), ct = el('clipText');
+          if (cb && ct) {
+            cb.style.display = 'flex';
+            ct.textContent = 'Clipboard: ' + res.count + ' item(s) ' + (res.op === 'cut' ? 'cut' : 'copied') + ' from ' + FM.path;
+          }
+        }
+      } catch(e) { toast('Clipboard request failed.'); }
+    });
+  }
+
+  if (el('btnClipPaste')) el('btnClipPaste').onclick = function(){ fmPost({ action: 'clip_paste' }); };
+  if (el('btnClipClear')) {
+    el('btnClipClear').onclick = function(){
+      fmXhr('POST', FM.self + '?p=' + encodeURIComponent(FM.rel), encodeFields({ action: 'clip_clear', ajax: '1', tok: FM.tok }), function(){
+        if (el('clipBar')) el('clipBar').style.display = 'none';
+        toast('Clipboard cleared.');
+      });
+    };
+  }
+
+  // ---------- Bulk Buttons ----------
+  if (el('bulkCopy')) el('bulkCopy').onclick = function(){ setClipboard('copy', selectedItems()); };
+  if (el('bulkCut'))  el('bulkCut').onclick  = function(){ setClipboard('cut', selectedItems()); };
+  if (el('bulkTransfer')) {
+    el('bulkTransfer').onclick = function(){
+      var s = selectedItems(); if (!s.length) return;
+      fillHiddenItems('transferItems', s);
+      openModal('transferModal');
+    };
+  }
+  if (el('bulkZip')) {
+    el('bulkZip').onclick = function(){
+      var s = selectedItems(); if (!s.length) return;
+      fillHiddenItems('bulkZipItems', s);
+      openModal('bulkZipModal');
+    };
+  }
+  if (el('bulkChmod')) {
+    el('bulkChmod').onclick = function(){
+      var s = selectedItems(); if (!s.length) return;
+      fillHiddenItems('bulkChmodItems', s);
+      openModal('bulkChmodModal');
+    };
+  }
+  if (el('bulkDelete')) {
+    el('bulkDelete').onclick = function(){
+      var s = selectedItems(); if (!s.length) return;
+      if (!confirm('Permanently delete ' + s.length + ' selected item(s)?')) return;
+      fmPost({ action: 'bulk', bulk_op: 'delete', 'items[]': s });
+    };
+  }
+
+  // ---------- Chmod Matrix Sync ----------
+  var pmIds = ['pm_ur','pm_uw','pm_ux','pm_gr','pm_gw','pm_gx','pm_or','pm_ow','pm_ox'];
+  var pmLead = '0';
+  function modeToBoxes(str){
+    var s = (str || '').replace(/[^0-7]/g, '');
+    if (s.length === 3) { pmLead = '0'; s = '0' + s; }
+    if (s.length !== 4) return;
+    pmLead = s.charAt(0);
+    var d = [parseInt(s.charAt(1), 10), parseInt(s.charAt(2), 10), parseInt(s.charAt(3), 10)];
+    el('pm_ur').checked = !!(d[0] & 4); el('pm_uw').checked = !!(d[0] & 2); el('pm_ux').checked = !!(d[0] & 1);
+    el('pm_gr').checked = !!(d[1] & 4); el('pm_gw').checked = !!(d[1] & 2); el('pm_gx').checked = !!(d[1] & 1);
+    el('pm_or').checked = !!(d[2] & 4); el('pm_ow').checked = !!(d[2] & 2); el('pm_ox').checked = !!(d[2] & 1);
+  }
+  function boxesToMode(){
+    var u = (el('pm_ur').checked ? 4 : 0) + (el('pm_uw').checked ? 2 : 0) + (el('pm_ux').checked ? 1 : 0);
+    var g = (el('pm_gr').checked ? 4 : 0) + (el('pm_gw').checked ? 2 : 0) + (el('pm_gx').checked ? 1 : 0);
+    var o = (el('pm_or').checked ? 4 : 0) + (el('pm_ow').checked ? 2 : 0) + (el('pm_ox').checked ? 1 : 0);
+    el('chmodMode').value = pmLead + u + g + o;
+  }
+  for (var pi = 0; pi < pmIds.length; pi++) {
+    if (el(pmIds[pi])) el(pmIds[pi]).addEventListener('change', boxesToMode);
+  }
+  if (el('chmodMode')) {
+    el('chmodMode').addEventListener('input', function(){ modeToBoxes(this.value); });
+  }
+
+  // ---------- Delegated Row/Card Actions ----------
+  document.addEventListener('click', function(e){
+    var btn = closestAttr(e.target, 'data-act');
+    if (!btn) return;
+    var act  = btn.getAttribute('data-act');
+    var name = btn.getAttribute('data-name') || '';
+    var nmEnc = encodeURIComponent(name);
+
+    if (act === 'rename') {
+      el('renameOld').value = name;
+      el('renameNew').value = name;
+      openModal('renameModal');
+      setTimeout(function(){ el('renameNew').focus(); el('renameNew').select(); }, 50);
+    } else if (act === 'chmod') {
+      var perms = btn.getAttribute('data-perms') || '0644';
+      el('chmodItem').value = name;
+      el('chmodLabel').textContent = name;
+      el('chmodMode').value = perms;
+      modeToBoxes(perms);
+      var rw = el('chmodRecWrap');
+      if (rw) rw.style.display = (btn.getAttribute('data-is-dir') === '1') ? 'flex' : 'none';
+      openModal('chmodModal');
+    } else if (act === 'copy') {
+      setClipboard('copy', [name]);
+    } else if (act === 'cut') {
+      setClipboard('cut', [name]);
+    } else if (act === 'dup') {
+      window.location.href = FM.self + '?p=' + encodeURIComponent(FM.rel) + '&dup=' + nmEnc + '&tok=' + encodeURIComponent(FM.tok);
+    } else if (act === 'zip') {
+      window.location.href = FM.self + '?p=' + encodeURIComponent(FM.rel) + '&zip=' + nmEnc + '&tok=' + encodeURIComponent(FM.tok);
+    } else if (act === 'unzip') {
+      if (confirm('Extract "' + name + '" into the current folder?')) {
+        window.location.href = FM.self + '?p=' + encodeURIComponent(FM.rel) + '&unzip=' + nmEnc + '&tok=' + encodeURIComponent(FM.tok);
+      }
+    } else if (act === 'del') {
+      if (confirm('Permanently delete "' + name + '"?')) {
+        window.location.href = FM.self + '?p=' + encodeURIComponent(FM.rel) + '&del=' + nmEnc + '&tok=' + encodeURIComponent(FM.tok);
+      }
+    } else if (act === 'info') {
+      var tbl = el('infoTbl');
+      tbl.innerHTML = '<tr><td colspan="2" style="color:var(--muted);">Loading...</td></tr>';
+      openModal('infoModal');
+      fmXhr('GET', FM.self + '?p=' + encodeURIComponent(FM.rel) + '&info=' + nmEnc, null, function(st, txt){
+        try {
+          var d = JSON.parse(txt);
+          if (d.error) { tbl.innerHTML = '<tr><td colspan="2">' + d.error + '</td></tr>'; return; }
+          tbl.innerHTML = '';
+          var rows = [
+            ['Name', d.name], ['Path', d.path, 1], ['Type', d.type], ['Size', d.size],
+            ['MIME', d.mime], ['Perms', d.perms], ['Access', d.rw],
+            ['Owner/Grp', d.owner + ' / ' + d.group], ['Modified', d.mtime], ['Accessed', d.atime],
+            ['MD5', d.md5, 1], ['SHA-1', d.sha1, 1], ['SHA-256', d.sha256, 1]
+          ];
+          for (var i = 0; i < rows.length; i++) {
+            var tr = document.createElement('tr');
+            var td1 = document.createElement('td'); td1.textContent = rows[i][0];
+            var td2 = document.createElement('td');
+            var sp = document.createElement('span'); sp.textContent = rows[i][1] || '—';
+            td2.appendChild(sp);
+            if (rows[i][2] && rows[i][1] && rows[i][1] !== '—') {
+              var cp = document.createElement('button');
+              cp.type = 'button'; cp.className = 'rbtn'; cp.title = 'Copy';
+              cp.style.marginLeft = '6px';
+              cp.innerHTML = '<span class="material-icons" style="font-size:14px;">content_copy</span>';
+              (function(v){ cp.onclick = function(){ copyText(v); }; })(rows[i][1]);
+              td2.appendChild(cp);
+            }
+            tr.appendChild(td1); tr.appendChild(td2);
+            tbl.appendChild(tr);
+          }
+        } catch(err) { tbl.innerHTML = '<tr><td colspan="2">Failed to load details.</td></tr>'; }
+      });
+    } else if (act === 'preview') {
+      var kind = btn.getAttribute('data-kind');
+      var url  = btn.getAttribute('data-url');
+      var body = el('previewBody');
+      el('previewTitle').textContent = name;
+      el('previewRaw').href = url;
+      el('previewDl').href  = FM.self + '?p=' + encodeURIComponent(FM.rel) + '&dl=' + nmEnc;
+      body.innerHTML = '';
+      if (kind === 'img') {
+        var img = document.createElement('img'); img.src = url; img.alt = name;
+        body.appendChild(img);
+      } else if (kind === 'audio') {
+        var aud = document.createElement('audio'); aud.controls = true; aud.src = url; aud.style.width = '100%';
+        body.appendChild(aud);
+      } else if (kind === 'video') {
+        var vid = document.createElement('video'); vid.controls = true; vid.src = url;
+        body.appendChild(vid);
+      } else if (kind === 'pdf') {
+        var ifr = document.createElement('iframe'); ifr.src = url;
+        body.appendChild(ifr);
+      }
+      openModal('previewModal');
+    }
+  });
+
+  // ---------- Upload Drag & Drop ----------
+  var dz = el('dropzone'), uin = el('uploadInput'), ulst = el('uploadList');
+  function showSelectedFiles(files){
+    if (!ulst) return;
+    if (!files || !files.length) { ulst.textContent = ''; return; }
+    var out = [];
+    for (var i = 0; i < files.length; i++) {
+      out.push(files[i].name + ' (' + Math.round(files[i].size / 1024) + ' KB)');
+    }
+    ulst.textContent = files.length + ' file(s): ' + out.join(', ');
+  }
+  if (dz && uin) {
+    dz.onclick = function(){ uin.click(); };
+    uin.addEventListener('change', function(){ showSelectedFiles(this.files); });
+    dz.addEventListener('dragover', function(e){ e.preventDefault(); dz.className = 'dropzone drag'; });
+    dz.addEventListener('dragleave', function(){ dz.className = 'dropzone'; });
+    dz.addEventListener('drop', function(e){
+      e.preventDefault(); dz.className = 'dropzone';
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        try { uin.files = e.dataTransfer.files; } catch(err) {}
+        showSelectedFiles(e.dataTransfer.files);
+      }
+    });
+  }
+
+  // ---------- Global Keyboard Shortcuts ----------
+  document.addEventListener('keydown', function(e){
+    if (e.keyCode === 27) closeModals();
+    if (!FM.editFile && e.altKey && e.keyCode === 38 && FM.canUp) {
+      window.location.href = FM.self + '?p=' + encodeURIComponent(FM.parentRel);
+    }
+  });
+
+  // ---------- Optimized Code/Text Editor ----------
+  var ta = el('edTa');
+  if (ta && FM.editFile) {
+    var gutter   = el('edGutter');
+    var dirty    = false;
+    var draftKey = 'fm_draft:' + FM.path + '/' + FM.editFile;
+    var origVal  = ta.value;
+    var draftTmr = null;
+    var wrapOn   = fmLS.get('fm_ed_wrap', false);
+    var lnOn     = fmLS.get('fm_ed_ln', true);
+    var tabSz    = fmLS.get('fm_ed_tab', 4);
+    var fontSz   = fmLS.get('fm_ed_fs', 13);
+
+    function applyEdPrefs(){
+      ta.style.fontSize = fontSz + 'px';
+      gutter.style.fontSize = fontSz + 'px';
+      ta.style.tabSize = tabSz;
+      if (el('edTabSize')) el('edTabSize').value = String(tabSz);
+      ta.className = wrapOn ? 'ed-ta wrap' : 'ed-ta';
+      gutter.className = (lnOn && !wrapOn) ? 'ed-gutter' : 'ed-gutter hide';
+    }
+    applyEdPrefs();
+
+    function utf8ByteLen(s){
+      try { return unescape(encodeURIComponent(s)).length; }
+      catch(e) { return s.length; }
+    }
+
+    var lastLineCount = -1;
+    function updateGutter(){
+      var lines = ta.value.split('\n').length;
+      if (lines !== lastLineCount) {
+        lastLineCount = lines;
+        var arr = [];
+        for (var i = 1; i <= lines; i++) arr.push(i);
+        gutter.textContent = arr.join('\n');
+      }
+      gutter.scrollTop = ta.scrollTop;
+      if (el('stLines')) el('stLines').textContent = lines;
+      if (el('stChars')) el('stChars').textContent = ta.value.length;
+      if (el('stBytes')) el('stBytes').textContent = utf8ByteLen(ta.value);
+    }
+
+    function updateCaret(){
+      var pos = ta.selectionStart || 0;
+      var end = ta.selectionEnd || 0;
+      var before = ta.value.slice(0, pos);
+      var parts = before.split('\n');
+      if (el('stLn'))  el('stLn').textContent = parts.length;
+      if (el('stCol')) el('stCol').textContent = parts[parts.length - 1].length + 1;
+      if (el('stSel')) el('stSel').textContent = Math.max(0, end - pos);
+    }
+
+    function setDirty(flag){
+      dirty = flag;
+      if (el('edDirtyBadge')) el('edDirtyBadge').style.display = flag ? 'inline-block' : 'none';
+    }
+
+    updateGutter();
+    updateCaret();
+
+    // Check for unsaved browser draft
+    var savedDraft = fmLS.get(draftKey, null);
+    if (savedDraft !== null && typeof savedDraft === 'string' && savedDraft !== origVal && el('edDraftBar')) {
+      el('edDraftBar').style.display = 'flex';
+      el('btnRestoreDraft').onclick = function(){
+        ta.value = savedDraft;
+        el('edDraftBar').style.display = 'none';
+        setDirty(true);
+        updateGutter(); updateCaret();
+        toast('Draft restored.');
+      };
+      el('btnDiscardDraft').onclick = function(){
+        fmLS.del(draftKey);
+        el('edDraftBar').style.display = 'none';
+        toast('Draft discarded.');
+      };
+    }
+
+    ta.addEventListener('scroll', function(){ gutter.scrollTop = ta.scrollTop; });
+    ta.addEventListener('click', updateCaret);
+    ta.addEventListener('keyup', updateCaret);
+    ta.addEventListener('input', function(){
+      setDirty(ta.value !== origVal);
+      updateGutter();
+      updateCaret();
+      clearTimeout(draftTmr);
+      draftTmr = setTimeout(function(){
+        if (dirty) fmLS.set(draftKey, ta.value);
+        else fmLS.del(draftKey);
+      }, 900);
+    });
+
+    // Tab / Shift+Tab / Enter auto-indent / Ctrl+S / Ctrl+F
+    ta.addEventListener('keydown', function(e){
+      if ((e.ctrlKey || e.metaKey) && e.keyCode === 83) {
+        e.preventDefault();
+        if (!FM.editReadonly) saveEditor();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.keyCode === 70) {
+        e.preventDefault();
+        el('edFindBar').className = 'ed-find open';
+        el('fQuery').focus();
+        return;
+      }
+      if (e.keyCode === 9) {
+        e.preventDefault();
+        var s = ta.selectionStart, end = ta.selectionEnd;
+        var sp = new Array(parseInt(tabSz, 10) + 1).join(' ');
+        if (!e.shiftKey) {
+          ta.value = ta.value.slice(0, s) + sp + ta.value.slice(end);
+          ta.selectionStart = ta.selectionEnd = s + sp.length;
+        } else {
+          var lineStart = ta.value.lastIndexOf('\n', s - 1) + 1;
+          var re = new RegExp('^ {1,' + tabSz + '}');
+          var chunk = ta.value.slice(lineStart, end);
+          var out = chunk.split('\n').map(function(l){ return l.replace(re, ''); }).join('\n');
+          ta.value = ta.value.slice(0, lineStart) + out + ta.value.slice(end);
+          ta.selectionStart = lineStart;
+          ta.selectionEnd = lineStart + out.length;
+        }
+        setDirty(true); updateGutter(); updateCaret();
+      } else if (e.keyCode === 13 && !e.shiftKey) {
+        var cpos = ta.selectionStart;
+        var ls = ta.value.lastIndexOf('\n', cpos - 1) + 1;
+        var m = ta.value.slice(ls, cpos).match(/^[ \t]+/);
+        if (m) {
+          e.preventDefault();
+          var ins = '\n' + m[0];
+          ta.value = ta.value.slice(0, cpos) + ins + ta.value.slice(ta.selectionEnd);
+          ta.selectionStart = ta.selectionEnd = cpos + ins.length;
+          setDirty(true); updateGutter(); updateCaret();
+        }
+      }
+    });
+
+    // Editor Controls
+    if (el('edEnc')) el('edEnc').addEventListener('change', function(){ el('stEnc').textContent = this.value; setDirty(true); });
+    if (el('edEol')) el('edEol').addEventListener('change', function(){ el('stEol').textContent = this.value; setDirty(true); });
+    if (el('edBomBtn')) {
+      el('edBomBtn').onclick = function(){
+        var cur = el('edBomInput').value === '1';
+        el('edBomInput').value = cur ? '0' : '1';
+        el('edBomLbl').textContent = cur ? 'OFF' : 'ON';
+        el('stBom').textContent = cur ? 'OFF' : 'ON';
+        setDirty(true);
+      };
+    }
+    if (el('edTabSize')) el('edTabSize').addEventListener('change', function(){ tabSz = parseInt(this.value, 10) || 4; fmLS.set('fm_ed_tab', tabSz); applyEdPrefs(); });
+    if (el('edLnBtn'))   el('edLnBtn').onclick   = function(){ lnOn = !lnOn; fmLS.set('fm_ed_ln', lnOn); applyEdPrefs(); };
+    if (el('edWrapBtn')) el('edWrapBtn').onclick = function(){ wrapOn = !wrapOn; fmLS.set('fm_ed_wrap', wrapOn); applyEdPrefs(); };
+    if (el('edFsInc'))   el('edFsInc').onclick   = function(){ fontSz = Math.min(26, fontSz + 1); fmLS.set('fm_ed_fs', fontSz); applyEdPrefs(); };
+    if (el('edFsDec'))   el('edFsDec').onclick   = function(){ fontSz = Math.max(10, fontSz - 1); fmLS.set('fm_ed_fs', fontSz); applyEdPrefs(); };
+    if (el('edCopyAllBtn')) el('edCopyAllBtn').onclick = function(){ copyText(ta.value); };
+    if (el('edJsonBtn')) {
+      el('edJsonBtn').onclick = function(){
+        try {
+          ta.value = JSON.stringify(JSON.parse(ta.value), null, parseInt(tabSz, 10) || 4);
+          setDirty(true); updateGutter(); toast('JSON formatted.');
+        } catch(err) { toast('Invalid JSON: ' + err.message); }
+      };
+    }
+
+    // Find & Replace
+    var fBar = el('edFindBar'), fQ = el('fQuery'), fR = el('fRepl'), fCase = el('fCase'), fCnt = el('fCount');
+    if (el('edFindBtn')) el('edFindBtn').onclick = function(){ fBar.className = (fBar.className.indexOf('open') !== -1) ? 'ed-find' : 'ed-find open'; if (fBar.className.indexOf('open') !== -1) fQ.focus(); };
+    if (el('fCloseBtn')) el('fCloseBtn').onclick = function(){ fBar.className = 'ed-find'; ta.focus(); };
+
+    function getMatches(){
+      var q = fQ.value;
+      if (!q) return [];
+      var hay = fCase.checked ? ta.value : ta.value.toLowerCase();
+      var ndl = fCase.checked ? q : q.toLowerCase();
+      var out = [], idx = 0;
+      while ((idx = hay.indexOf(ndl, idx)) !== -1) {
+        out.push(idx);
+        idx += Math.max(1, ndl.length);
+      }
+      return out;
+    }
+    function jumpMatch(dir){
+      var m = getMatches();
+      if (!m.length) { fCnt.textContent = '0/0'; return; }
+      var cur = (dir > 0) ? ta.selectionEnd : ta.selectionStart;
+      var pick = (dir > 0) ? 0 : m.length - 1;
+      for (var i = 0; i < m.length; i++) {
+        if (dir > 0 && m[i] >= cur) { pick = i; break; }
+        if (dir < 0 && m[i] < cur) pick = i;
+      }
+      var pos = m[pick];
+      ta.focus();
+      ta.setSelectionRange(pos, pos + fQ.value.length);
+      var lineNo = ta.value.slice(0, pos).split('\n').length;
+      ta.scrollTop = Math.max(0, (lineNo - 5) * (fontSz * 1.55));
+      fCnt.textContent = (pick + 1) + '/' + m.length;
+      updateCaret();
+    }
+    if (fQ) fQ.addEventListener('input', function(){ var m = getMatches(); fCnt.textContent = m.length ? ('0/' + m.length) : '0/0'; });
+    if (fQ) fQ.addEventListener('keydown', function(e){ if (e.keyCode === 13) { e.preventDefault(); jumpMatch(e.shiftKey ? -1 : 1); } });
+    if (el('fNextBtn')) el('fNextBtn').onclick = function(){ jumpMatch(1); };
+    if (el('fPrevBtn')) el('fPrevBtn').onclick = function(){ jumpMatch(-1); };
+    if (el('fReplBtn')) {
+      el('fReplBtn').onclick = function(){
+        var q = fQ.value; if (!q) return;
+        var sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+        var match = fCase.checked ? (sel === q) : (sel.toLowerCase() === q.toLowerCase());
+        if (match) {
+          var s = ta.selectionStart;
+          ta.value = ta.value.slice(0, s) + fR.value + ta.value.slice(ta.selectionEnd);
+          ta.setSelectionRange(s + fR.value.length, s + fR.value.length);
+          setDirty(true); updateGutter();
+        }
+        jumpMatch(1);
+      };
+    }
+    if (el('fReplAllBtn')) {
+      el('fReplAllBtn').onclick = function(){
+        var q = fQ.value; if (!q) return;
+        var esc = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        var re = new RegExp(esc, fCase.checked ? 'g' : 'gi');
+        var m = ta.value.match(re);
+        if (!m) { fCnt.textContent = '0/0'; return; }
+        ta.value = ta.value.replace(re, fR.value);
+        setDirty(true); updateGutter();
+        fCnt.textContent = '0/0';
+        toast('Replaced ' + m.length + ' occurrence(s).');
+      };
+    }
+
+    // AJAX Save
+    function saveEditor(){
+      var btn = el('edSaveBtn');
+      if (btn) btn.disabled = true;
+      var payload = encodeFields({
+        action: 'save_file',
+        ajax: '1',
+        tok: FM.tok,
+        item: FM.editFile,
+        content: ta.value,
+        encoding: el('edEnc').value,
+        eol: el('edEol').value,
+        bom: el('edBomInput').value,
+        backup: (el('edBackupChk') && el('edBackupChk').checked) ? '1' : '0'
+      });
+      fmXhr('POST', FM.self + '?p=' + encodeURIComponent(FM.rel), payload, function(st, txt){
+        if (btn) btn.disabled = false;
+        try {
+          var res = JSON.parse(txt);
+          toast(res.msg || (res.ok ? 'Saved.' : 'Save failed.'));
+          if (res.ok) {
+            origVal = ta.value;
+            setDirty(false);
+            fmLS.del(draftKey);
+            if (el('edSizeBadge')) el('edSizeBadge').textContent = res.size;
+            if (el('edDraftBar')) el('edDraftBar').style.display = 'none';
+          }
+        } catch(e) {
+          toast('Unexpected save response; falling back to form submit.');
+          el('editorForm').submit();
+        }
+      });
+    }
+    if (el('edSaveBtn')) el('edSaveBtn').onclick = saveEditor;
+
+    window.onbeforeunload = function(){
+      if (dirty) return 'You have unsaved changes.';
+    };
+  }
+})();
+</script>
+</body>
+</html>
